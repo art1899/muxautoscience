@@ -18,7 +18,8 @@ key; the message for each failure, and the model the chat names then; a message 
 cannot carry; Forget or a new key while a call is open (the library's retries stop); a rejected key is not
 remembered; an overloaded API that asks for a long wait; Stop while Claude is being asked and while the reply
 arrives; a connection that drops and an error inside a stream; the reply parser; the model choice; the fallback
-option refused once; a reply after a server-side fallback; a copy of the page whose policy blocks the API.
+option refused once; a reply after a server-side fallback; that the page's own policy refuses other addresses; a
+copy of the page whose policy blocks the API.
 """
 
 from __future__ import annotations
@@ -563,6 +564,45 @@ def test_an_api_that_refuses_the_fallback_option_gets_the_request_without_it(
         check_request(api.requests[-1], fallbacks=False)  # not sent again in this tab
     finally:
         api.close()
+
+
+def test_the_pages_own_policy_refuses_other_addresses(open_page: Any) -> None:
+    """The web build's own content security policy, served with no header (as GitHub Pages serves it): the browser
+    refuses an image, a script, a style sheet and a request from the page to another address, whatever script
+    asks: none of them reaches the network.  (Chromium reports the blocked loads of elements as requests that
+    fail because of the policy ("csp"); those are taken off the fixture's list of requests to other addresses.)"""
+    run = open_page(web=True)
+    reached: list[str] = []
+    failed: dict[str, str] = {}
+    run.context.route(
+        "https://elsewhere.invalid/**", lambda route: (reached.append(route.request.url), route.abort())
+    )
+    run.page.on("requestfailed", lambda request: failed.__setitem__(request.url, request.failure or ""))
+    found = run.page.evaluate(
+        """async () => {
+            const seen = [];
+            document.addEventListener("securitypolicyviolation", (e) => seen.push(e.effectiveDirective));
+            const away = "https://elsewhere.invalid/";
+            new Image().src = away + "pixel.png?data=1";
+            const script = document.createElement("script");
+            script.src = away + "script.js";
+            document.head.append(script);
+            const sheet = document.createElement("link");
+            sheet.rel = "stylesheet";
+            sheet.href = away + "sheet.css";
+            document.head.append(sheet);
+            let fetched = "sent";
+            try { await fetch(away + "data"); } catch (error) { fetched = "refused"; }
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            return {seen, fetched};
+        }"""
+    )
+    assert found["fetched"] == "refused"
+    assert {"img-src", "script-src-elem", "style-src-elem", "connect-src"} <= set(found["seen"])
+    assert reached == []
+    away = [url for url in run.outside if url.startswith("https://elsewhere.invalid/")]
+    assert len(away) == 3 and all(failed.get(url) == "csp" for url in away), (away, failed)
+    run.outside[:] = [url for url in run.outside if url not in away]
 
 
 def test_a_copy_whose_policy_blocks_the_api(open_page: Any, api: MessagesApiStandIn) -> None:

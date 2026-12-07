@@ -470,12 +470,40 @@ class StreamTransport(BaseTransport):
             self.current_timeout_s = self.resync_settle_s
             try:
                 async with asyncio.timeout(self.resync_settle_s):
-                    try:
-                        await self._read_exactly(1)
-                    except NotImplementedError:
-                        await self._read_until(self.read_termination.encode(self.encoding))
+                    await self._listen()
             except TimeoutError:
-                return  # a whole settle period without a byte
+                # An event loop that wakes up late (on a busy computer) handles the arrival of a
+                # byte and the end of the settle period in the same pass, and then the time limit
+                # wins over the read that had its byte: the byte is still waiting.  Silence is a
+                # settle period without a byte, so look once more before believing in it.
+                if not await self._waiting():
+                    return  # a whole settle period without a byte
+
+    async def _listen(self) -> None:
+        """Wait for the next byte, or the next line where bytes cannot be read one by one."""
+        try:
+            await self._read_exactly(1)
+        except NotImplementedError:
+            await self._read_until(self.read_termination.encode(self.encoding))
+
+    async def _waiting(self) -> bool:
+        """Whether input is waiting already: a read for it completes without waiting for more."""
+        probe = asyncio.ensure_future(self._listen())
+        probe.add_done_callback(lambda task: task.cancelled() or task.exception())
+        try:
+            # The probe takes its first step before this task resumes; a read that finds its
+            # bytes there returns in that step.
+            await asyncio.sleep(0)
+            if not probe.done():
+                probe.cancel()  # a cancelled read leaves the input as it was
+            await asyncio.wait({probe})
+        except BaseException:
+            probe.cancel()
+            raise
+        if probe.cancelled():
+            return False
+        probe.result()  # a read that failed: the line is not in a state to be written to
+        return True
 
     def _late_resync_account(self) -> CommunicationError | None:
         """Why :meth:`_resync` had not finished when ``resync_timeout_s`` ran out, if the transport knows.

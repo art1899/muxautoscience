@@ -6,6 +6,7 @@ import hashlib
 import http.server
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -78,6 +79,9 @@ def test_the_site_ships_labmux_whole_and_nothing_the_viewer_would_not_serve(
     for path, text in bundle["labmux"].items():
         assert text == (REPO / "src" / path).read_text(encoding="utf-8"), path
     assert bundle["bench"]["lab.yaml"] == (REPO / "examples/demo/lab.yaml").read_text()
+    # The commit it was built from, marked when what the page carries differs from that commit.
+    assert re.fullmatch(r"[0-9a-f]{40}(\+dirty)?|unknown", bundle["labmux_commit"]), bundle["labmux_commit"]
+    assert all((build.REPO_ROOT / path).exists() for path in build.CARRIED)
     assert set(bundle["bridge"]) == {"labmux_browser.py"}
     # The console's files differ from labmux's only by the listed replacements.
     for name in ("dom.js", "sse.js", "markdown.js", "app.css", "favicon.svg"):
@@ -275,11 +279,18 @@ def test_the_web_target_ships_the_library_with_its_licences(built_web: tuple[Pat
     html = (out / "index.html").read_text()
     assert "page-key-dialog" in html and "page-key-button" in html and "Remember in this browser" in html
     assert "<form" not in html.split("page-key-dialog", 1)[1].split("</dialog>", 1)[0]
-    # Its own content security policy, first in <head>: connections to its own address and the Claude API only.
+    # Its own content security policy, first in <head>: everything loaded from its own address, connections to it
+    # and to the Claude API only (tests/test_page_key.py checks that Chromium enforces it).
     head = html.split("<head>", 1)[1]
     assert head.lstrip().startswith('<meta charset="utf-8">\n' + build.WEB_POLICY)
     assert html.count("Content-Security-Policy") == 1
-    assert "connect-src 'self' blob: https://api.anthropic.com\"" in build.WEB_POLICY
+    directives = dict(part.strip().split(" ", 1) for part in build.WEB_CSP.split(";"))
+    assert directives["default-src"] == "'self'"
+    assert directives["connect-src"] == "'self' blob: https://api.anthropic.com"
+    assert directives["object-src"] == "'none'" and directives["form-action"] == "'none'"
+    # Every directive that names addresses names only the page's own and, for connections, the Claude API.
+    assert not [d for d, v in directives.items() if "https:" in v.replace("https://api.anthropic.com", "")]
+    assert not [d for d, v in directives.items() if d != "connect-src" and "api.anthropic.com" in v]
     assert 'id="page-key-origin"' in html and "where other pages at that address could read it" in html
     bridge = (out / "bridge.js").read_text()
     assert f'const SDK_MODULE = "{build.SITE_SDK}";' in bridge and build.SDK_LINE not in bridge
@@ -430,6 +441,31 @@ def test_git_would_commit_the_source_and_nothing_else() -> None:
         if (ROOT / f).stat().st_size > LARGEST
     ]
     assert large == [], f"too large for a source file, and not ignored by git: {large}"
+
+
+def test_the_readme_lists_each_tool_and_the_source_names_no_machine_of_its_own() -> None:
+    """The README's layout table names exactly the files in tools/; no source file here carries an absolute path
+    of the machine it was written on (a tool that runs only there has no place in the published source)."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    listed = set(re.findall(r"^\| `tools/([^`]+)` \|", readme, re.MULTILINE))
+    present = {p.name for p in (ROOT / "tools").iterdir() if p.is_file() and p.suffix in (".py", ".js")}
+    assert listed == present
+    # (Pyodide's own home folder, in its file system inside the page, is not a machine's.)
+    machine = re.compile(r"(?<![\w.])/(?:opt|root|usr/local|home(?!/pyodide/)|mnt|tmp/claude)/[\w.-]")
+    found = [
+        f"{path.relative_to(ROOT).as_posix()}: {match.group(0)}"
+        for folder in ("page", "tools", "tests", "sdk")
+        for path in sorted((ROOT / folder).rglob("*"))
+        if path.is_file()
+        and path.suffix in (".py", ".js", ".mjs", ".json", ".md", ".css")
+        and not {"node_modules", "dist", "__pycache__"} & set(path.parts)
+        for match in machine.finditer(path.read_text(encoding="utf-8", errors="replace"))
+    ]
+    found += [
+        f"build.py or README.md: {m.group(0)}"
+        for m in machine.finditer(readme + (ROOT / "build.py").read_text())
+    ]
+    assert found == []
 
 
 def test_git_ignores_what_is_built_downloaded_or_cached_here() -> None:

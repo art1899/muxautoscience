@@ -3,7 +3,8 @@
 labmux's demonstration also runs as a single web page: labmux's own Python code runs in the browser
 under Pyodide (Python compiled to WebAssembly, shipped with the page), with labmux's real operator
 console, the simulated demo bench of [`examples/demo/lab.yaml`](../examples/demo/lab.yaml) and a chat
-in which Claude plans and runs the work through labmux's own agent loop. Every tool call Claude makes
+that asks Claude to plan and run the work through labmux's own agent loop (not yet seen answered by
+Claude: see [What has been tried](#what-has-been-tried-and-what-has-not)). Every tool call Claude makes
 still goes through labmux's checks, the person's approvals and its limits. There is no server: the lab
 lives in the browser tab, and a reload starts a fresh bench.
 
@@ -13,7 +14,9 @@ The page's source, and the details of how it is built, are in
 ## Try it
 
 * **On claude.ai:** <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (public). The chat asks Claude
-  on your own Claude account; the first time, you are asked whether the page may do so.
+  on your own Claude account; the viewer is expected to ask you once whether the page may do so (not
+  seen here). The copy published there is put up by hand from a build of this repository and can lag
+  behind it; its `python.json` names the commit it was built from (see [Publishing](#publishing)).
 * **As an ordinary website, with your own Anthropic API key:** the same page is built for GitHub Pages
   by the workflow `.github/workflows/pages.yml` and will be served at
   `https://art1899.github.io/muxautoscience/` once GitHub Pages is switched on for the repository (it
@@ -30,8 +33,8 @@ running.
 
 | Build | Published as | Who answers the chat | What the page may contact |
 | --- | --- | --- | --- |
-| `--target artifact` | a claude.ai artifact | Claude, on the viewer's own Claude account (the viewer's `claude.use("sample")`); the footer offers its quick, default and complex tiers | its own address only: the viewer's content security policy allows nothing else, so the API-key way is not offered there |
-| `--target web` | an ordinary website (GitHub Pages) | Claude through the Claude API, with an API key the visitor enters in the page (model `claude-opus-5-5` by default; Sonnet 5.5 and Haiku 5.5 can be chosen) | its own address and `https://api.anthropic.com` only: the build carries a content security policy that says so |
+| `--target artifact` | a claude.ai artifact | Claude, on the viewer's own Claude account (the viewer's `claude.use("sample")`); the footer offers its quick, default and complex tiers | its own address (and the viewer's two font hosts): the viewer's content security policy allows nothing else, so the API-key way is not offered there |
+| `--target web` | an ordinary website (GitHub Pages) | Claude through the Claude API, with an API key the visitor enters in the page (model `claude-opus-5-5` by default; Sonnet 5.5 and Haiku 5.5 can be chosen) | its own address and `https://api.anthropic.com`: the build's content security policy lets the page load files only from its own address and send network requests (fetch, XHR, WebSocket) only to those two; it does not cover navigation, such as a link that is followed |
 
 Both builds send Claude the same thing: a leading turn with labmux's system prompt (as labmux's agent
 loop gives it, with the bench's instructions), the eleven tools with their descriptions and input
@@ -118,8 +121,9 @@ npm's folders are ignored by git.
 ## Publishing
 
 * **The claude.ai artifact:** every file of the artifact build, with its path as the served path,
-  published as one artifact that declares the capability `{"sample": {}}`. The published copy is the
-  link above.
+  published as one artifact that declares the capability `{"sample": {}}`, by hand. The copy at the
+  link above is republished that way from a build of a pushed commit, so it can lag behind this
+  repository; its `python.json` names the commit it was built from (`labmux_commit`).
 * **GitHub Pages:** the workflow `.github/workflows/pages.yml` builds the web target and deploys it. It
   deploys only once the repository's owner switches GitHub Pages on: Settings, Pages, Source: GitHub
   Actions. Until then its first job asks the GitHub API whether Pages is on, finds that it is not,
@@ -140,10 +144,12 @@ Tried:
   fresh Claude.
 * Anthropic's API answered a cross-site preflight for the headers the Claude API library sends with
   `access-control-allow-origin: *`.
-* The artifact build was started in the claude.ai artifact viewer's own shell: the page started and
-  the sign-in worked. The chat there was answered by a stand-in for the viewer's Claude.
-* The page's tests, in Chromium, with stand-ins for both ways to Claude: the whole demonstration on
-  each way, what each request to the API carries, that nothing goes to any other address, where the
+* The artifact build was started in a local emulator of the claude.ai artifact viewer (it serves the
+  viewer's own shell code), not on claude.ai itself: the page started and the sign-in worked. The chat
+  there was answered by a stand-in for the viewer's Claude.
+* The page's tests, in Chromium, with stand-ins for both ways to Claude: the scripted demonstration
+  scenario on each way, that the web build's policy makes the browser refuse loads and requests to
+  another address, what each request to the API carries, that nothing goes to any other address, where the
   key is and is not kept, and each failure's message.
 
 Not tried:
@@ -152,6 +158,6 @@ Not tried:
   the page sends it, which response headers it exposes to a browser, and how a server-side fallback
   looks in a real stream are not known.
 * There is no record here of the page's chat being answered by Claude through either of its two ways:
-  the fresh Claude above was not reached through them, and in the viewer's shell a stand-in answered.
+  the fresh Claude above was not reached through them, and in the viewer emulator a stand-in answered.
 * The Pages workflow and the CI job `browser-demo` have not run on GitHub yet.
 * Browsers other than Chromium.

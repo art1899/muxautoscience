@@ -1,7 +1,7 @@
 // A stand-in for Claude in a Claude viewer, for the tests: window.claude.use("sample").
 //
-// It follows the page's JSON protocol ({"say", "calls"}) through the filmed
-// demonstration (labmux's examples/demo/script.py and scenario.py): inventory,
+// It follows the page's JSON protocol ({"say", "calls"}) through the scripted
+// demonstration scenario (labmux's examples/demo/script.py and scenario.py): inventory,
 // plan, dry run, question; after "Yes, run it." the run, get_job and a report
 // of the readings - read from the tool results it is sent, never made up; and
 // in a new chat, Modify of the saved automation: the change, the dry run, the

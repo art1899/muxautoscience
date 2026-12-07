@@ -45,7 +45,7 @@ same.
 ### Set up (on a laptop)
 
 ```
-pip install 'labmux[all]'            # or, in a checkout: pip install -e '.[all]'
+pip install -e '.[all]'              # in a checkout of this repository (no package index release yet)
 export ANTHROPIC_API_KEY=...         # your key; never put it in a file you commit
 mkdir demo && cp examples/demo/lab.yaml demo/lab.yaml
 labmux chat -c demo/lab.yaml -p "What is on the bench?"

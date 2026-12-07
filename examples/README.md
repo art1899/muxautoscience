@@ -13,6 +13,7 @@ otherwise.
 | [`scripting/`](scripting/README.md) | operating a lab from a Python script, with no model |
 | [`plugin-package/`](plugin-package/README.md) | an installable package that adds one plugin to each of labmux's six plugin groups |
 | [`mcp/`](mcp/README.md) | configuration for MCP clients, and a script that connects to labmux as an MCP client |
+| [`demo/`](demo/lab.yaml) | the bench of the demonstration in [docs/demo-runbook.md](../docs/demo-runbook.md) (the demo bench without its standing approval), `rehearse.py`, which plays the demonstration through the real console with a scripted stand-in for the model, and `record.py`, which records it |
 | [`browser/`](browser/README.md) | the demonstration as one web page: labmux under Pyodide in the browser, with its console, the demo bench and a chat with Claude |
 
 ## Where the examples keep their state
@@ -176,7 +177,7 @@ checks of `labmux.testing`. Steps to install, check, test and uninstall it:
 configuration snippets for Claude Desktop and Claude Code; replace the `/path/to/` parts with your
 own. `check_client.py` connects to labmux the way an MCP client does and prints what a client is
 offered, without a model and without changing anything in the lab (it needs
-`pip install 'labmux[mcp]'`):
+`pip install -e '.[mcp]'` in the repository's top directory):
 
 ```bash
 cd examples/mcp && python check_client.py stdio ../full_bench.yaml
@@ -199,11 +200,11 @@ How to set up each client, and what a client can and cannot approve: [mcp.md](..
 ## In a web page: `browser/`
 
 A static page that runs labmux's own Python code in the browser (Pyodide 0.29.0, shipped with the
-page), with the operator console, the simulated demo bench (`demo/lab.yaml`) and a chat in which
-Claude works through labmux's agent loop. It is built in two forms: a claude.ai artifact, where the
-chat runs on the viewer's own Claude account, and a website for GitHub Pages, where the visitor enters
-their own Anthropic API key. Building it needs the Pyodide files it downloads and, for the website,
-Node 22 and npm:
+page), with the operator console, the simulated demo bench (`examples/demo/lab.yaml`) and a chat
+that asks Claude to work through labmux's agent loop. It is built in two forms: a claude.ai
+artifact, where the chat runs on the viewer's own Claude account, and a website for GitHub Pages,
+where the visitor enters their own Anthropic API key. Building it needs the Pyodide files it
+downloads and, for the website, Node 22 and npm:
 
 ```bash
 python examples/browser/tools/fetch_runtime.py

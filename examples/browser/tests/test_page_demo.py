@@ -1,6 +1,6 @@
-"""Stage 2: the whole filmed demonstration through the real console page, Claude answering through the page.
+"""Stage 2: the scripted demonstration scenario through the real console page, a stand-in answering for Claude.
 
-Claude is the stand-in in ``stubs/claude_demo.js`` (window.claude does not exist
+The stand-in for Claude is ``stubs/claude_demo.js`` (window.claude does not exist
 outside a Claude viewer); it speaks the page's JSON protocol and is
 memoryless, like the real one.  Everything else is real: labmux's agent loop
 runs the tools, the approval card is the console's own, the readings come from
@@ -58,7 +58,7 @@ def approve(page: Page, title: str) -> None:
 
 
 def play_the_demonstration(page: Page) -> None:
-    """The filmed demonstration, from the first message to the second report (both ways to Claude play it)."""
+    """The scripted demonstration scenario, first message to second report (both ways to Claude play it)."""
     chat = page.locator("#chat-body")
 
     # 1. The manual workflow; inventory, plan, dry run, question.

@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -59,8 +61,15 @@ class SlowLine(StreamTransport):
     """A line whose far end answers ``delay`` seconds after each command, wanted or not.
 
     ``replies`` maps a command to its reply: one line, or several that follow
-    each other ``gap`` seconds apart.  ``chatter`` makes the far end send a
-    byte of noise every that many seconds, from the first write on.
+    each other ``gap`` seconds apart.  ``chatter`` makes the far end talk
+    whenever it is listened to, from the first write on: a read that finds
+    nothing to return gets a byte of noise at once (once the event loop has
+    turned), ``chatter`` times in all - ``math.inf`` for a line that never
+    falls silent.  The noise is driven by the transport's own reads, not by a
+    clock, so the line is talking whenever the transport listens, however
+    slowly the computer runs.  And it talks on while the computer is busy
+    elsewhere: a read that comes a millisecond or more after the last byte of
+    noise finds the next one waiting already.
     """
 
     def __init__(
@@ -69,7 +78,7 @@ class SlowLine(StreamTransport):
         *,
         delay: float = 0.05,
         gap: float = 0.0,
-        chatter: float | None = None,
+        chatter: float = 0,
         **settings: Any,
     ) -> None:
         settings = {"timeout_s": 0.5, "resync_settle_s": 0.04, "resync_timeout_s": 0.4, **settings}
@@ -78,6 +87,9 @@ class SlowLine(StreamTransport):
         self.delay = delay
         self.gap = gap
         self.chatter = chatter
+        #: Bytes of noise sent so far, and when the last of them arrived.
+        self.chattered = 0
+        self.last_noise = 0.0
         #: Every line written, with the time it was written at.
         self.sent: list[tuple[str, float]] = []
         #: When bytes last arrived from the far end.
@@ -105,10 +117,22 @@ class SlowLine(StreamTransport):
         self.last_arrival = asyncio.get_running_loop().time()
         self._arrived.set()
 
-    def _chatter(self) -> None:
-        assert self.chatter is not None
-        self._deliver(b"~")
-        self._timers.append(asyncio.get_running_loop().call_later(self.chatter, self._chatter))
+    async def _more(self) -> None:
+        """Wait until more bytes have arrived - at once, while the far end is talking."""
+        if self.sent and self.chattered < self.chatter:
+            # A real line does not answer without the event loop turning, and a read that never
+            # waited would keep the time limits around it from ever expiring.  But real time goes
+            # on while the event loop does not turn (the process lost its core just as a time
+            # limit was set, and the limit is due before the read could wait), and a line that
+            # never falls silent has said something meanwhile.
+            if asyncio.get_running_loop().time() - self.last_noise < 0.001:
+                await asyncio.sleep(0)
+            self.chattered += 1
+            self._deliver(b"~")
+            self.last_noise = self.last_arrival
+            return
+        self._arrived.clear()
+        await self._arrived.wait()
 
     async def _write(self, data: bytes) -> None:
         loop = asyncio.get_running_loop()
@@ -116,8 +140,6 @@ class SlowLine(StreamTransport):
         if hang:
             await asyncio.sleep(hang)
         line = data.decode().strip()
-        if self.chatter is not None and not self.sent:
-            self._timers.append(loop.call_later(self.chatter, self._chatter))
         self.sent.append((line, loop.time()))
         reply = self.replies.get(line)
         parts = [reply] if isinstance(reply, str) else list(reply or [])
@@ -127,8 +149,7 @@ class SlowLine(StreamTransport):
 
     async def _read_until(self, terminator: bytes) -> bytes:
         while terminator not in self._buffer:
-            self._arrived.clear()
-            await self._arrived.wait()
+            await self._more()
         end = self._buffer.index(terminator) + len(terminator)
         data = bytes(self._buffer[:end])
         del self._buffer[:end]
@@ -136,8 +157,7 @@ class SlowLine(StreamTransport):
 
     async def _read_exactly(self, count: int) -> bytes:
         while len(self._buffer) < count:
-            self._arrived.clear()
-            await self._arrived.wait()
+            await self._more()
         data = bytes(self._buffer[:count])
         del self._buffer[:count]
         return data
@@ -183,21 +203,110 @@ async def test_resynchronising_waits_until_the_line_has_been_silent() -> None:
 
 
 async def test_a_line_that_never_falls_silent_is_a_communication_error_and_nothing_is_sent() -> None:
-    line = SlowLine({"A?": "a"}, delay=0.2, chatter=0.01, resync_settle_s=0.03, resync_timeout_s=0.15)
+    line = SlowLine({"A?": "a"}, delay=0.2, chatter=math.inf, resync_settle_s=0.03, resync_timeout_s=0.15)
     await line.open()
     with pytest.raises(CommandTimeoutError):
         await line.ask("A?", timeout_s=0.02)
     started = asyncio.get_running_loop().time()
+    heard = line.chattered
     with pytest.raises(CommunicationError) as caught:
         await line.ask("B?")
     assert not isinstance(caught.value, CommandTimeoutError)  # this one takes the device out of service
     assert "resynchronise" in caught.value.message and "nothing was sent" in caught.value.message
     assert caught.value.hint
-    assert 0.1 < asyncio.get_running_loop().time() - started < 0.4
+    assert asyncio.get_running_loop().time() - started > 0.1  # it listened, for resync_timeout_s
+    assert line.chattered > heard  # and heard the line talking
     assert line.lines == ["A?"]  # B? never went out
     with pytest.raises(CommunicationError):  # and the transport stays out of step
         await line.send("C")
     assert line.lines == ["A?"]
+
+
+async def test_a_line_that_falls_silent_while_it_is_listened_to_is_written_to() -> None:
+    # The counterpart of the test above, with the same far end: it talks to the next 50 reads of
+    # the resynchronisation and then stops.  B? goes out once the line has been silent for a
+    # settle period, not before.
+    line = SlowLine({"B?": "b"}, delay=0.05, resync_settle_s=0.03, resync_timeout_s=5.0)
+    await line.open()
+    with pytest.raises(CommandTimeoutError):
+        await line.ask("A?", timeout_s=0.02)  # never answered: an exchange cut short
+    line.chatter = line.chattered + 50
+    assert await line.ask("B?") == "b"
+    assert line.chattered == line.chatter  # all of it was listened to
+    assert line.lines == ["A?", "B?"]
+    assert line.sent[1][1] >= line.last_noise + 0.03 - 0.005
+
+
+async def test_a_byte_that_comes_as_the_settle_period_ends_on_a_busy_event_loop_is_heard() -> None:
+    # The event loop is busy (another device, a large reply, a garbage collection) while the
+    # resynchronisation listens, and when it gets round to it again, a byte has arrived and the
+    # settle period is over, both at once.  The byte came within the settle period: no silence.
+    # (Before the fix the time limit won over the read that had its byte, and B? went out a
+    # fraction of a millisecond after the instrument had last said something.)
+    settle = 0.05
+
+    class BusyMoment(SlowLine):
+        busy = True
+
+        def _noise(self) -> None:
+            self._deliver(b"~")
+            self.last_noise = self.last_arrival
+
+        async def _read_exactly(self, count: int) -> bytes:
+            if self.busy:  # the first read of the resynchronisation
+                self.busy = False
+                loop = asyncio.get_running_loop()
+                loop.call_later(settle / 2, self._noise)
+                loop.call_soon(time.sleep, 2 * settle)  # blocks the event loop, past both moments
+            return await super()._read_exactly(count)
+
+    line = BusyMoment({"B?": "b"}, delay=0.05, resync_settle_s=settle, resync_timeout_s=5.0)
+    await line.open()
+    with pytest.raises(CommandTimeoutError):
+        await line.ask("A?", timeout_s=0.02)
+    assert await line.ask("B?") == "b"
+    assert line.lines == ["A?", "B?"]
+    assert line.last_noise > 0
+    assert line.sent[1][1] >= line.last_noise + settle - 0.005
+
+
+async def test_a_line_lost_as_the_settle_period_ends_on_a_busy_event_loop_is_not_written_to() -> None:
+    # As above, but what the busy event loop finds at the end of the settle period is a line that
+    # was lost within it.  The second look at the line fails, and that failure is reported:
+    # it is no silence, and nothing goes out.
+    settle = 0.05
+
+    class LostMoment(SlowLine):
+        busy = True
+        lost = False
+
+        def _lose(self) -> None:
+            self.lost = True
+            self._arrived.set()
+
+        async def _more(self) -> None:
+            if not self.lost:
+                await super()._more()
+            if self.lost:
+                raise CommunicationError("the line is gone", hint="Reconnect it.")
+
+        async def _read_exactly(self, count: int) -> bytes:
+            if self.busy:  # the first read of the resynchronisation
+                self.busy = False
+                loop = asyncio.get_running_loop()
+                loop.call_later(settle / 2, self._lose)
+                loop.call_soon(time.sleep, 2 * settle)  # blocks the event loop, past both moments
+            return await super()._read_exactly(count)
+
+    line = LostMoment({"B?": "b"}, delay=0.05, resync_settle_s=settle, resync_timeout_s=5.0)
+    await line.open()
+    with pytest.raises(CommandTimeoutError):
+        await line.ask("A?", timeout_s=0.02)
+    with pytest.raises(CommunicationError) as caught:
+        await line.ask("B?")
+    assert line.lost
+    assert line.lines == ["A?"]  # B? never went out
+    assert "the line is gone" in caught.value.message and "nothing was sent" in caught.value.message
 
 
 async def test_a_transport_that_is_in_step_does_not_wait() -> None:
@@ -314,7 +423,7 @@ async def test_a_new_connection_may_be_written_to_even_if_the_line_does_not_fall
     # the command that would silence the instrument is a write.  Reconnecting is the way out:
     # the driver's on_connect has to be able to bring the instrument into a known state.
     line = SlowLine(
-        {"A?": "a", "QUIET": "ok"}, delay=0.2, chatter=0.01, resync_settle_s=0.03, resync_timeout_s=0.1
+        {"A?": "a", "QUIET": "ok"}, delay=0.2, chatter=math.inf, resync_settle_s=0.03, resync_timeout_s=0.1
     )
     await line.open()
     with pytest.raises(CommandTimeoutError):
@@ -323,8 +432,7 @@ async def test_a_new_connection_may_be_written_to_even_if_the_line_does_not_fall
         await line.send("QUIET")
     with pytest.raises(CommunicationError):  # as often as it is tried
         await line.send("QUIET")
-    line._timers = []  # the instrument goes on chattering while the port is closed
-    await line.close()
+    await line.close()  # the instrument goes on chattering while the port is closed
     await line.open()
     started = asyncio.get_running_loop().time()
     await line.send("QUIET")  # after one attempt to resynchronise, which fails
@@ -568,20 +676,31 @@ async def test_the_stop_after_a_command_deadline_is_answered_by_the_instruments_
 
 
 async def test_a_device_whose_line_cannot_be_resynchronised_goes_out_of_service() -> None:
+    # SPIN has to reach the line before its deadline, so the deadline is long enough for a busy
+    # computer (with 0.05 s, a job that started late timed out before writing: the line was then
+    # quiet and STOP went out), and the reply comes long after it.
+    class PatientSpinner(WiredSpinner):
+        driver = "toy.patient_spinner"
+
+        @command(risk=Risk.LOW, timeout_s=0.5)
+        async def spin(self) -> str:
+            """Start the rotor."""
+            return await self.transport.ask("SPIN 3000")
+
     wire = SlowLine(
         {"SPIN 3000": "OK", "STOP": "OK"},
-        delay=0.2,
-        chatter=0.01,
+        delay=5.0,
+        chatter=math.inf,
         timeout_s=1.0,
         resync_settle_s=0.03,
         resync_timeout_s=0.1,
     )
     lab = Lab("wired", policy=SafetyPolicy(confirm_at="high"))
-    spinner = WiredSpinner("sp_1", transport=wire)
+    spinner = PatientSpinner("sp_1", transport=wire)
     lab.add_device(spinner)
     async with lab:
         job = await lab.execute("sp_1", "spin", {})
-        await job.wait(2)
+        await job.wait(5)
         assert job.error is not None and job.error["code"] == "timeout"
         assert job.error["details"]["device_stop"]["outcome"] == "failed"
         assert spinner.stop_replies == []  # nobody's reply was taken for the answer to STOP

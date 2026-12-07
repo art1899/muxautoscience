@@ -2,9 +2,10 @@
 
 A web page that *is* the labmux demonstration: labmux's own Python code running in the browser
 under Pyodide, labmux's real operator console page, the simulated demo bench
-(`examples/demo/lab.yaml`), and a chat in which Claude plans and runs the work through labmux's own
-agent loop - every tool call still goes through labmux's checks, the person's approvals and its
-limits. Nothing here is a deployment of labmux, and this is not how labmux talks to Claude in a real
+(`examples/demo/lab.yaml`), and a chat that asks Claude to plan and run the work through labmux's
+own agent loop - every tool call still goes through labmux's checks, the person's approvals and its
+limits. No chat on this page has yet been answered by Claude (see "What was tested, and what was
+not"). Nothing here is a deployment of labmux, and this is not how labmux talks to Claude in a real
 installation (see "What is not the same" below). Where to try it, and what has been tried, in short:
 [docs/browser-demo.md](../../docs/browser-demo.md).
 
@@ -59,9 +60,13 @@ page (a password field; nothing is submitted anywhere). What the dialog says, an
   `/api` bridge, not into Python (labmux_browser sees only the reply). The library is given a `fetch`
   that refuses any other address and follows no redirect (the Messages API does not redirect; a
   followed redirect would send the conversation again to the address it names, and in some browsers the
-  key). The web build also carries its own content security policy, `connect-src 'self' blob:
-  https://api.anthropic.com`, so the browser itself refuses connections from the page to any other
-  address, whatever script asks.
+  key). The web build also carries its own content security policy (`default-src 'self'`,
+  `connect-src 'self' blob: https://api.anthropic.com`; the whole policy is `WEB_CSP` in `build.py`):
+  the browser loads scripts, styles, images and fonts only from the page's own address, and lets the
+  page's network requests (fetch, XHR, WebSocket, EventSource) go only to that address and
+  api.anthropic.com, whatever script asks. A policy does not cover navigation: a link that is followed, or a script that changes the
+  page's address, could still carry data to another address. The page's own script does neither; the one
+  link in the key dialog (to the Claude Console) carries nothing.
 * What goes to api.anthropic.com with each call: the key, the turns (the instructions, the chat's
   messages, labmux's tool results), the settings below, the browser's usual request headers, and the
   library's own `x-stainless-*` headers: the names and versions of the browser and the operating system,
@@ -121,7 +126,6 @@ and remedies; devices, approvals, the emergency stop and jobs work as usual.
 | `tools/viewer_like_server.py` | Serves a folder as the claude.ai viewer serves an artifact (its content security policy; 415 for kinds of file it does not serve), or with `--plain` as an ordinary website. |
 | `tools/try_boot.py` | Starts a built site in Chromium and reports the start; never calls the real API. |
 | `tools/wasm_check.js` | With Node (`node examples/browser/tools/wasm_check.js examples/browser/site`): checks that each WebAssembly module of a built site is valid and lists its sections and imports. |
-| `tools/emu_demo.js` | The script that ran the artifact build in the claude.ai viewer's own shell (the artifact emulator of a Claude cloud session). Its paths are that environment's; it runs nowhere else. Kept as the record of how that check was made. |
 | `tests/` | `pytest` + Playwright tests; stand-ins for the viewer's Claude (`tests/stubs/claude_*.js`) and for the Claude API: on the wire (`tests/claude_api_stand_in.py`, a Playwright route) and, for replies that arrive over time, inside the page (`tests/stubs/claude_api_streaming.js`). |
 
 Build and test, from the repository's top directory, in an environment with labmux installed with its
@@ -170,7 +174,8 @@ CI runs them in a job of their own (`browser-demo` in `.github/workflows/ci.yml`
   path into one line of `bridge.js` (`SDK_MODULE`); the artifact build leaves it empty, so that build
   never offers the key way, ships no library and names none.
 * `python.json`: labmux's package as text (every file under `src/labmux` except byte-code), the glue
-  module, the demo bench's `lab.yaml`, and the commit the page was built from.
+  module, the demo bench's `lab.yaml`, and the commit the page was built from (`labmux_commit`, with
+  `+dirty` after it when labmux's package, `build.py`, `page/` or the bench differ from that commit).
 * `pyodide/`: Pyodide v0.29.0, shipped with the page (the viewer lets a page fetch only its own files
   and serves no archives): `pyodide.js`, `pyodide.asm.js` and `pyodide.asm.wasm` unchanged; its archives
   (standard library and the packages labmux needs) as what is in them - text files in `stdlib.json` and
@@ -211,7 +216,7 @@ All changes are made by `build.py` (`CHANGES`); `dom.js`, `sse.js`, `markdown.js
 
 | File | Change | Why |
 | --- | --- | --- |
-| `index.html` | Web build only: a content security policy (`connect-src 'self' blob: https://api.anthropic.com`) first in `<head>` | The page may connect to its own address and the Claude API only (a website such as GitHub Pages sets no policy; the viewer sets its own, stricter one). |
+| `index.html` | Web build only: a content security policy (`WEB_CSP`: `default-src 'self'`, `connect-src 'self' blob: https://api.anthropic.com`, ...) first in `<head>` | The page loads only its own files and makes network requests only to its own address and the Claude API (a website such as GitHub Pages sets no policy; the viewer sets its own). Navigation is not covered by a policy. |
 | `index.html` | `/favicon.svg`, `/app.css`, `/app.js` made relative | The page is not served at the root. |
 | `index.html` | `page.css` and `bridge.js` added before `app.js` | The bridge must replace `fetch` before the console's first request. |
 | `index.html` | Start overlay after `<body>` | Shows the start steps and a plain message if something fails. |
@@ -222,8 +227,10 @@ All changes are made by `build.py` (`CHANGES`); `dom.js`, `sse.js`, `markdown.js
 
 ## What was tested, and what was not
 
-Tested here (Chromium through Playwright, `tests/`): the whole filmed demonstration through both ways
-(the same scripted conversation, `tests/stubs/claude_demo.js`); what each API request carries (the key
+Tested here (Chromium through Playwright, `tests/`): the scripted demonstration scenario
+(`examples/demo/scenario.py`) through both ways, with a stand-in answering for Claude (the same scripted
+conversation, `tests/stubs/claude_demo.js`); that the web build's policy makes the browser refuse an
+image, a script, a style sheet and a fetch from another address; what each API request carries (the key
 header, `anthropic-version`, the browser-access header, the beta header, the library's `x-stainless-*`
 headers, model, `stream`, `max_tokens`, thinking, effort, fallbacks, the turns, the two cache marks) and
 that nothing goes anywhere else, also when the API stand-in answers with a redirect (to another address,
@@ -254,9 +261,10 @@ Tried outside the tests:
   approval card appears); the changed wording has not been run with a fresh Claude.
 * **The cross-site preflight.** Anthropic's API answered a preflight (`OPTIONS`) from another origin for
   the headers the SDK sends with `access-control-allow-origin: *`. No request with a key followed it.
-* **The artifact build in the claude.ai viewer's own shell** (`tools/emu_demo.js`): the page started and
-  the sign-in worked there. The chat there was answered by a stand-in for the viewer's Claude, not by
-  Claude.
+* **The artifact build in a local emulator of the claude.ai artifact viewer** (it serves the viewer's own
+  shell code), not on claude.ai itself: the page started and the sign-in worked there. The chat there
+  was answered by a stand-in for the viewer's Claude, not by Claude. The script that drove it depended
+  on that one machine's tooling and is not in this repository.
 
 Not tested, and not known:
 
@@ -271,7 +279,7 @@ Not tested, and not known:
   network stack: the tests that use it (the reply arriving over time, Stop in the middle, a lost
   connection, an error event in a stream) do not exercise CORS or the browser's own headers.
 * There is no record here of the page's chat being answered by Claude through either of its two ways:
-  the fresh Claude above was not reached through them, and in the viewer's shell a stand-in answered.
+  the fresh Claude above was not reached through them, and in the viewer emulator a stand-in answered.
 * The Pages workflow (`.github/workflows/pages.yml`) and the CI job `browser-demo` have not run on GitHub
   yet. The major versions of the actions they name exist (checked through jsDelivr's copy of the
   actions' repositories; github.com was not reachable from here).
@@ -309,8 +317,9 @@ Not tested, and not known:
 ## Publishing
 
 * **claude.ai artifact**: publish every file of the artifact build (`site/`) with its path as the served
-  path (`index.html` first), then declare the capability `{"sample": {}}`. The published copy is
-  <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (public).
+  path (`index.html` first), then declare the capability `{"sample": {}}`. A copy is published at
+  <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (public). It is republished by hand from a build of
+  a pushed commit, so it can lag behind this folder; `labmux_commit` in its `python.json` names the commit.
 * **GitHub Pages**: `.github/workflows/pages.yml` downloads the runtime, bundles the SDK with `npm ci`,
   builds `--target web --repo .` into `_site` and deploys it - once GitHub Pages is switched on for the
   repository with GitHub Actions as its source (Settings, Pages, Source: GitHub Actions), which only the

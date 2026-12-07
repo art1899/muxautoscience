@@ -12,8 +12,8 @@ the artifact target, ``site-web/`` for the web target).
 
 What it writes, and nothing else:
 
-* ``index.html``, ``app.js``, ``dom.js``, ``sse.js``, ``app.css``,
-  ``favicon.svg``: labmux's own console page (``src/labmux/web/static/``),
+* ``index.html``, ``app.js``, ``dom.js``, ``sse.js``, ``markdown.js``,
+  ``app.css``, ``favicon.svg``: labmux's own console page (``src/labmux/web/static/``),
   changed only by the exact replacements listed in :data:`CHANGES` - each must
   match the source exactly once, or the build stops and says which.
 * ``bridge.js``, ``page.css``: this demonstration's own script and styles
@@ -51,8 +51,11 @@ from cdn.jsdelivr.net/pyodide/v0.29.0/full/); each is checked against the
 SHA-256 pinned here (:data:`PYODIDE_CORE`, the same bytes as in the npm
 package ``pyodide@0.29.0``) or in Pyodide's own lock file.
 
-The repository is only read.  The one git command run is ``git rev-parse
-HEAD`` (it changes nothing), to record which commit the page was built from.
+The repository is only read.  The git commands run change nothing: ``git
+rev-parse HEAD`` records which commit the page was built from, and ``git diff
+--quiet HEAD`` with ``git ls-files --others --exclude-standard`` find whether
+what the page carries differs from that commit (then the commit is recorded
+with ``+dirty`` after it).
 """
 
 from __future__ import annotations
@@ -167,10 +170,19 @@ FOOTER = f"""<!-- Browser demonstration (build.py): the line that says what this
 </footer>
 @KEY_DIALOG@</body>"""
 
-#: The web target's content security policy: the page may connect to its own address and to the Claude API, and
-#: nowhere else - whatever script asks (a website such as GitHub Pages sets no such header; the claude.ai viewer
-#: sets a stricter one of its own).  The artifact target gets none.
-WEB_POLICY = '<meta http-equiv="Content-Security-Policy" content="connect-src \'self\' blob: https://api.anthropic.com">\n'
+#: The web target's content security policy (a website such as GitHub Pages sets no such header; the claude.ai
+#: viewer sets one of its own, and the artifact target gets none).  The browser then loads scripts, styles, images,
+#: fonts and everything else only from the page's own address, and connects (fetch, XHR, WebSocket, EventSource)
+#: only to it and to the Claude API.  Pyodide needs 'unsafe-eval' and 'wasm-unsafe-eval' to compile its
+#: WebAssembly.  A policy cannot stop navigation: a link that is followed, or a script that changes the page's
+#: address, is not covered (the page's own script does neither).  frame-ancestors has no effect in a <meta> policy
+#: and is left out.
+WEB_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self' blob: https://api.anthropic.com; object-src 'none'; "
+    "base-uri 'none'; form-action 'none'"
+)
+WEB_POLICY = f'<meta http-equiv="Content-Security-Policy" content="{WEB_CSP}">\n'
 
 #: The web target's controls for the API-key way (bridge.js fills the model list and shows what applies).
 KEY_CONTROLS = """  <label hidden>Claude model<select id="page-model"></select></label>
@@ -304,14 +316,25 @@ def _package_files(repo: Path) -> dict[str, str]:
     return files
 
 
+#: What the page carries from the repository, for :func:`_commit`'s check of local changes.
+CARRIED = ("src/labmux", "examples/browser/build.py", "examples/browser/page", "examples/demo/lab.yaml")
+
+
 def _commit(repo: Path) -> str:
+    """The commit the page is built from, with ``+dirty`` if what the page carries differs from it."""
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+
     try:
-        done = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-        )
-    except (OSError, subprocess.CalledProcessError):
+        head = git("rev-parse", "HEAD")
+        if head.returncode != 0:
+            return "unknown"
+        changed = git("diff", "--quiet", "HEAD", "--", *CARRIED).returncode != 0
+        added = git("ls-files", "--others", "--exclude-standard", "--", *CARRIED).stdout.strip() != ""
+    except OSError:
         return "unknown"
-    return done.stdout.strip()
+    return head.stdout.strip() + ("+dirty" if changed or added else "")
 
 
 # -- the Python runtime: Pyodide's own files, and its archives as what is in them ---------------

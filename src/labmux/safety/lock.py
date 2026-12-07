@@ -18,7 +18,7 @@ a lock file left behind by a crash holds nobody up.  The file itself is never
 removed - removing it would let two processes lock two different files of the
 same name.
 
-The Windows branch has not been run.
+The Windows branch runs in the CI's Windows job; it has not been run on a lab computer.
 
 The state directory holds what decides whether the lab may act - the
 emergency-stop latch, the audit log, this lock and, written by the command

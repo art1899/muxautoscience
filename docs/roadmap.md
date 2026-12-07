@@ -164,7 +164,6 @@ the lab's own pipeline and approvals; none exists.
 
 ## Platforms
 
-The code has Windows branches (the lab lock, the chat's Ctrl-C handling, serial port errors) that
-have not been run. The CI workflow in `.github/workflows/ci.yml` has a Windows and a macOS job, but
-it has not run anywhere yet, since the project has no public home. Reports from Windows and macOS
-are welcome.
+The CI workflow in `.github/workflows/ci.yml` runs the suite on GitHub's Linux, macOS and Windows
+runners, and it passes on all three. Neither Windows nor macOS ran against real serial or VISA
+hardware, and nobody has run a bench from either. Reports from Windows and macOS are welcome.

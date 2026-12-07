@@ -17,24 +17,28 @@ What 0.1 leaves out: [docs/roadmap.md](docs/roadmap.md); changes: [CHANGELOG.md]
 ## Try it in your browser
 
 Nothing to install: the simulated demonstration bench, labmux and its operator console run inside one
-web page (labmux's own Python code, under Pyodide), and in the console's chat Claude plans and runs the
-work through labmux's checks and your approvals. Every instrument is simulated; a reload starts a fresh
-bench.
+web page (labmux's own Python code, under Pyodide), and the console's chat asks Claude to plan and run
+the work through labmux's checks and your approvals. Every instrument is simulated; a reload starts a
+fresh bench.
 
 * **On claude.ai:** <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (public). The chat runs on your
-  own Claude account, after a one-time question whether the page may use it.
+  own Claude account; the claude.ai viewer is expected to ask you once whether the page may use it. The
+  copy published there is put up by hand from a build of this repository and can lag behind it.
 * **As a website, with your own Anthropic API key:** the same page is built by the GitHub Pages workflow
   (`.github/workflows/pages.yml`) and will be served at `https://art1899.github.io/muxautoscience/` once
   GitHub Pages is enabled for this repository, which it is not yet. The key stays in your browser and is
   sent only to api.anthropic.com.
 
+Not yet tried: Claude answering the page's chat on either way (the page's tests use stand-ins for
+Claude), and the API-key way with a real key.
 [docs/browser-demo.md](docs/browser-demo.md) says what is sent where, what is simulated, how to build
 and test the page, and what has and has not been tried with a real Claude.
 
 ## Open in GitHub Codespaces
 
 Nothing to install on your computer: the repository opens in your browser with labmux installed and
-a simulated demonstration bench running.
+a simulated demonstration bench running. Not yet tried in a real Codespace: the steps follow
+`.devcontainer/`, which was tested locally behind a stand-in for GitHub's proxy.
 
 1. Optional, for the chat with Claude: add your Anthropic API key as a Codespaces secret named
    `ANTHROPIC_API_KEY` (GitHub, Settings, Codespaces, Secrets; give this repository access to it).

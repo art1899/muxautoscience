@@ -119,12 +119,12 @@ projects, is in [related-work.md](related-work.md).
 
 ## Does it run on Windows?
 
-The code has Windows branches - the lab lock uses `msvcrt`, the chat's Ctrl-C handling and the
-serial transport's port errors have Windows paths - but none of them is known to have been run
-(the lock module says so of its own). The repository's CI configuration includes a Windows job;
-this documentation was checked on Linux only. Try it and report what you find. On Windows, activate the virtual
-environment with `.venv\Scripts\activate` instead of `. .venv/bin/activate`, and serial ports are
-named `COM3` and so on.
+Tested in CI, not on a lab computer. The repository's CI runs the test suite on GitHub's Windows and
+macOS runners as well as on Linux, and it passes on all three, the lab lock's `msvcrt` branch
+included. Neither Windows nor macOS ran against real serial or VISA hardware, nobody has run a bench
+from either, and this documentation was checked on Linux only. Try it and report what you find. On
+Windows, activate the virtual environment with `.venv\Scripts\activate` instead of
+`. .venv/bin/activate`, and serial ports are named `COM3` and so on.
 
 ## Do I need hardware to try it?
 

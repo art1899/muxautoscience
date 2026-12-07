@@ -140,7 +140,9 @@ In a window narrower than 1100 pixels the Lab panel opens over the conversation 
 button at the left of the header. The header stays in view either way.
 
 Everything the page shows that came from a device, a driver, a model or a configuration file -
-names, messages, results - is shown as plain text, never as markup.
+names, messages, results - is shown as plain text, never as HTML. The one exception is a model's
+reply in the chat: it is rendered from a small, fixed part of Markdown into elements the page
+builds itself (`static/markdown.js`), and markup in it stays text.
 
 ## Approving
 
