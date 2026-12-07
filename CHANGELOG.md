@@ -88,7 +88,10 @@ This state was published early, for a demonstration. Left out, and to be done be
   ([docs/declarative-drivers.md](docs/declarative-drivers.md)). Every message of a command that
   acts counts as acting, unless it ends like a query or its step says `read: true`; such a message
   may not be sent by a property or a reading. `transport.types` restricts the transport types and
-  accepts registered plugin names.
+  accepts registered plugin names. After a reply that never came, only a line of that reply's
+  shape counts as the reply, also one the transport dropped while it resynchronised: an emergency
+  stop that interrupts a query is confirmed within a second instead of failing with "the
+  instrument's error queue could not be read".
 - Drivers, all `experimental`: `mettler.sics_balance` (Mettler-Toledo MT-SICS levels 0 and 1),
   `newera.ne1000` (New Era NE-1000 syringe pumps), and two YAML drivers, `namur.hotplate_stirrer`
   and `scpi.power_supply`.
@@ -106,6 +109,8 @@ This state was published early, for a demonstration. Left out, and to be done be
   without pyserial is refused when the lab is built (`labmux check` names the extra to install).
   `BaseTransport.type_name` records the type the configuration chose;
   `labmux.transports.base.settings_named` lists the settings a transport class takes.
+  `StreamTransport.resync_mark()` and `dropped_in_resync()` tell what a resynchronisation threw
+  away; `_discard_input` and `_resync` return the bytes they dropped (`None`: cannot tell).
 - A conformance kit for drivers and simulators (`labmux.testing`, `labmux check --driver`). It
   names its device after the driver (`acme.bath` becomes `acme_bath`); an `identify()` that raises,
   a transport plugin that leaves out an abstract method and an entry point whose module is missing

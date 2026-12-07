@@ -719,7 +719,11 @@ Points that are easy to get wrong:
   then matched by the names under which its class is registered.
 * **`_discard_input` is required** and must return at once: without it the transport cannot be
   brought back into step after a timeout, and a late reply would be taken for the answer to the
-  next request. A transport class that leaves out one of the base class's abstract methods is
+  next request. Let it return the bytes it dropped (the example returns nothing, which means
+  "cannot tell"): the resynchronisation then reports what it threw away
+  (`StreamTransport.dropped_in_resync`), and a declarative driver whose request was interrupted
+  by an emergency stop learns that the late reply has come and gone instead of waiting for it for
+  its whole time limit. An override of `_resync` reports the same way, by returning the bytes. A transport class that leaves out one of the base class's abstract methods is
   refused when the lab is built (`transport plugin 'acme.pipe' (PipeTransport) does not implement
   _close, _open`).
 * **Implement `_read_exactly`.** Resynchronisation reads byte by byte until the line is silent;

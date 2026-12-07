@@ -22,13 +22,19 @@ import textwrap
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from pathlib import Path
 from typing import Any, Self
 
 import pytest
 import yaml
 
+from conftest import Approver
+from labmux import CallContext, Lab
+from labmux.declarative import load_driver_file
 from labmux.errors import CommandTimeoutError, CommunicationError, ConfigurationError
 from labmux.transports.tcp import TcpTransport
+
+DEFINITIONS = Path(__file__).resolve().parents[1] / "src" / "labmux" / "drivers" / "definitions"
 
 pytestmark = pytest.mark.anyio
 
@@ -374,6 +380,55 @@ async def test_a_late_reply_that_comes_while_the_next_command_waits_for_silence_
         loop.call_later(0.08, speak, b"ow\n")
         assert await transport.ask("FAST?") == "fast"
         assert await transport.ask("FAST?") == "fast"
+
+
+async def test_the_resynchronisation_says_what_it_threw_away() -> None:
+    async with Instrument(scripted({"FAST?": "fast"})) as instrument, connected(instrument) as transport:
+        with pytest.raises(CommandTimeoutError):
+            await transport.ask("SLOW?", timeout_s=0.05)
+        mark = transport.resync_mark()
+        (await instrument.accepted()).write(b"slow\n")
+        time.sleep(0.02)  # noqa: ASYNC251 - blocking on purpose: it waits in the operating system's buffer
+        assert await transport.ask("FAST?") == "fast"
+        assert transport.dropped_in_resync(mark) == b"slow\n"
+
+
+async def test_a_declarative_stop_is_confirmed_when_the_answer_it_interrupted_came_during_the_resynchronisation() -> (
+    None
+):
+    """The SCPI supply over TCP, with the transport's default settings: an emergency stop comes while
+    set_output waits for its SYST:ERR?, whose answer comes while the transport resynchronises before
+    OUTP OFF.  The transport drops it and says so: the driver need not wait for it any more."""
+    heard: list[str] = []
+
+    async def supply(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while line := await reader.readline():
+            heard.append(line.decode().strip())
+            if heard[-1] == "*IDN?":
+                writer.write(b"ACME,PS,1,1\n")
+            elif heard[-1] == "SYST:ERR?" and heard.count("SYST:ERR?") > 1:
+                writer.write(b'0,"No error"\n')  # the first one is answered by hand, below
+
+    dev = load_driver_file(DEFINITIONS / "scpi_power_supply.yaml")
+    async with Instrument(supply) as instrument:
+        transport = TcpTransport(host="127.0.0.1", port=instrument.port)
+        lab = Lab("bench")
+        lab.add_device(dev("dev", transport=transport))
+        ctx = CallContext(actor="model", source="test", approver=Approver(True))
+        async with lab:
+            job = asyncio.create_task(
+                lab.execute("dev", "set_output", {"voltage_v": 5, "current_limit_a": 1}, ctx=ctx)
+            )
+            await eventually(lambda: "SYST:ERR?" in heard)
+            stop = asyncio.create_task(
+                lab.emergency_stop("test", ctx=CallContext(actor="pat", source="test"))
+            )
+            await eventually(lambda: transport._resyncing)
+            (await instrument.accepted()).write(b'0,"No error"\n')  # the interrupted answer, after all
+            report = await stop
+            await job
+    assert report["devices"]["dev"] == {"outcome": "stopped"}, report["devices"]
+    assert heard[heard.index("SYST:ERR?") + 1] == "OUTP OFF" and heard[-1] == "SYST:ERR?", heard
 
 
 @pytest.mark.parametrize("seen_by_the_event_loop", [True, False])

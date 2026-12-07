@@ -48,7 +48,7 @@ from labmux.model import DeviceState
 from labmux.safety.estop import EmergencyStop
 from labmux.tools import Toolset
 from labmux.transports import EmulatedTransport, ScriptedEmulator
-from labmux.transports.base import StreamTransport
+from labmux.transports.base import DROPPED_KEPT_MAX, StreamTransport
 from toys import ToyScale
 
 pytestmark = pytest.mark.anyio
@@ -627,6 +627,96 @@ async def test_an_emulated_transport_resynchronises_without_waiting() -> None:
     started = asyncio.get_running_loop().time()
     assert await transport.ask("A?", timeout_s=5.0) == "a"
     assert asyncio.get_running_loop().time() - started < 1.0
+
+
+class Telling(SlowLine):
+    """A line that says what it throws away (``_discard_input``), and on which ``during_resync``
+    arrives at the first read of the next resynchronisation - driven by the transport's own
+    reads, not by a clock."""
+
+    def __init__(self, **settings: Any) -> None:
+        super().__init__({"A?": "a"}, delay=0.0, **settings)
+        self.during_resync = b""
+
+    async def _read_exactly(self, count: int) -> bytes:
+        if self._resyncing and self.during_resync:
+            self._deliver(self.during_resync)
+            self.during_resync = b""
+        return await super()._read_exactly(count)
+
+    async def _discard_input(self) -> bytes:
+        dropped = bytes(self._buffer)
+        self._buffer.clear()
+        return dropped
+
+
+async def cut_short(line: StreamTransport) -> int:
+    """Cut an exchange short (its answer stays out); the mark of the resynchronisation that follows."""
+    with pytest.raises(CommandTimeoutError):
+        await line.ask("SILENT?", timeout_s=0.01)
+    return line.resync_mark()
+
+
+async def test_a_resynchronisation_says_what_it_threw_away() -> None:
+    # What a driver needs to know when it gave up on an answer: did the answer come, and go, while
+    # the transport resynchronised before its next write (an emergency stop does not wait for it)?
+    line = Telling(resync_settle_s=0.05, resync_timeout_s=1.0)
+    await line.open()
+    first = await cut_short(line)
+    assert line.dropped_in_resync(first) is None  # it has not run yet
+    line._deliver(b"95")  # arrived already: thrown away at once
+    line.during_resync = b".0\nSRQ\n"  # comes while the transport listens for silence
+    assert await line.ask("A?") == "a"
+    assert line.dropped_in_resync(first) == b"95.0\nSRQ\n"  # in the order it came
+    # A mark selects its own resynchronisation: the next one threw nothing away.
+    second = await cut_short(line)
+    assert second == first + 1
+    assert await line.ask("A?") == "a"
+    assert line.dropped_in_resync(second) == b""
+    assert line.dropped_in_resync(first) == b"95.0\nSRQ\n"
+    assert line.dropped_in_resync(second + 1) is None
+
+
+async def test_a_resynchronisation_that_cannot_tell_what_it_threw_away_says_so() -> None:
+    # A transport whose _discard_input returns nothing, and a protocol's own resynchronisation that
+    # returns nothing: no account, rather than a wrong one.
+    plain = SlowLine({"A?": "a"}, delay=0.0)
+    await plain.open()
+    mark = await cut_short(plain)
+    plain._deliver(b"95.0\n")
+    assert await plain.ask("A?") == "a"
+    assert plain.dropped_in_resync(mark) is None
+    own = Synchronising()
+    await own.open()
+    mark = await cut_short(own)
+    assert await own.ask("TEMP?") == "95.0"
+    assert own.resyncs == 1 and own.dropped_in_resync(mark) is None
+    # More than is worth an account: none.
+    line = Telling(resync_settle_s=0.05, resync_timeout_s=1.0)
+    await line.open()
+    mark = await cut_short(line)
+    line.during_resync = b"x" * DROPPED_KEPT_MAX + b"\n"
+    assert await line.ask("A?") == "a"
+    assert line.dropped_in_resync(mark) is None
+
+
+async def test_a_resynchronisation_that_fails_gives_no_account_of_what_it_threw_away() -> None:
+    line = Telling(chatter=math.inf, resync_settle_s=0.03, resync_timeout_s=0.15)
+    await line.open()
+    mark = await cut_short(line)
+    with pytest.raises(CommunicationError):
+        await line.ask("A?")
+    assert line.dropped_in_resync(mark) is None  # it heard the line, but did not end in step
+    assert line.resync_mark() == mark + 1
+
+
+async def test_an_emulated_transport_says_what_its_resynchronisation_threw_away() -> None:
+    transport = EmulatedTransport(ScriptedEmulator({"A?": "a"}), timeout_s=0.02)
+    await transport.open()
+    mark = await cut_short(transport)
+    transport.inject(b"left over\n")
+    assert await transport.ask("A?", timeout_s=5.0) == "a"
+    assert transport.dropped_in_resync(mark) == b"left over\n"
 
 
 class WiredSpinner(Device):

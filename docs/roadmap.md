@@ -138,6 +138,13 @@ Each driver page ends with what it does not support; the larger items:
   [pylabrobot.md](drivers/pylabrobot.md#not-supported-yet).
 * `sila2.device`: intermediate responses of observable commands, subscriptions to observable
   properties, taking SiLA locks, discovery. [sila2.md](drivers/sila2.md#not-supported-yet).
+* Instruments described in a YAML file, after a request whose reply never comes at all: every later
+  stop of that device is reported as not confirmed until an ordinary exchange has waited the
+  reply's whole time limit out, because the wait is counted from each new attempt, not from the
+  moment the request was sent. And on a protocol whose commands are acknowledged (one without
+  `queries_end_with`), a late reply that arrives after the line was resynchronised is read as the
+  answer to the stop's first message, and the stop is reported as failed. Both err on the side of
+  "not confirmed". [declarative-drivers.md](declarative-drivers.md#replies-and-requests).
 * Drivers for instruments nobody has written one for. Most line-based instruments need only a YAML
   file: [declarative-drivers.md](declarative-drivers.md).
 

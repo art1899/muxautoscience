@@ -427,6 +427,27 @@ async def test_bytes_returned_after_the_caller_gave_up_are_not_the_next_answer(
         assert await transport.ask("TEMP?") == "25.0"
 
 
+async def test_the_resynchronisation_says_what_it_threw_away(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Above all what the read that the caller gave up on brings: the resynchronisation waits for it.
+    transport = VisaTransport(resource=GPIB, backend=sim, timeout_s=0.5)
+    async with opened(transport):
+        blocked = BlockedReads(library(sim), monkeypatch)
+        with pytest.raises(CommandTimeoutError):
+            await transport.ask("HOLD?", timeout_s=0.05)
+        mark = transport.resync_mark()
+        assert blocked.entered.is_set()
+        instrument_says_late(sim)
+        asking = asyncio.ensure_future(transport.ask("*IDN?"))
+        async with asyncio.timeout(10):  # it waits for the abandoned read to come back
+            while not transport._resyncing:
+                await asyncio.sleep(0.001)
+        blocked.release.set()  # the abandoned read returns the late reply, during the resynchronisation
+        assert await asking == IDN
+        assert transport.dropped_in_resync(mark) == b"late reply\n"
+
+
 async def test_cancelled_read_loses_no_bytes(sim: str) -> None:
     transport = VisaTransport(resource=GPIB, backend=sim, timeout_s=0.5)
     async with opened(transport):

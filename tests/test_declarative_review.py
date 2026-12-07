@@ -1117,8 +1117,8 @@ class SlowLine(CuedLine):
             else:
                 loop.call_later(when, self.inject, piece)
 
-    async def _resync(self) -> None:
-        await StreamTransport._resync(self)
+    async def _resync(self) -> bytes | None:
+        return await StreamTransport._resync(self)
 
 
 async def test_v_regression_an_answer_to_a_send_does_not_shift_later_replies() -> None:
@@ -1410,8 +1410,8 @@ class Wire(CuedLine):
     def later(self, delay: float, chunk: bytes) -> None:
         asyncio.get_running_loop().call_later(delay, self.inject, chunk)
 
-    async def _resync(self) -> None:
-        await StreamTransport._resync(self)
+    async def _resync(self) -> bytes | None:
+        return await StreamTransport._resync(self)
 
 
 class Plate(LineEmulator):
@@ -1539,16 +1539,22 @@ async def test_v2_a_stop_waits_for_the_line_and_holds_it_to_the_end() -> None:
     assert [wire.wire[i] for i in stops] == ["STOP_1", "STOP_4"] and stops[1] == stops[0] + 1
 
 
-async def test_v2_scpi_emergency_stop_during_a_slow_answer_is_confirmed() -> None:
-    """SYST:ERR? of set_output takes 0.15 s; an emergency stop meanwhile still gets its confirmation."""
+@pytest.mark.parametrize("settle_s", [0.03, None], ids=["short-settle", "default-settings"])
+async def test_v2_scpi_emergency_stop_during_a_slow_answer_is_confirmed(settle_s: float | None) -> None:
+    """SYST:ERR? of set_output takes 0.15 s; an emergency stop meanwhile still gets its confirmation.
+
+    With the transport's default settings (resync_settle_s 0.2) the answer comes while the transport
+    resynchronises before OUTP OFF, and is dropped there; with 0.03 s it comes afterwards, while the
+    driver waits for it.  Either way it has come, and the line is in step.
+    """
     cls = load_driver_file(DEFINITIONS / "scpi_power_supply.yaml")
     supply = ScriptedEmulator({"*IDN?": "ACME,PS,1,1", "SYST:ERR?": '0,"No error"'})
+    short = {} if settle_s is None else {"resync_settle_s": settle_s, "resync_timeout_s": 0.5}
     wire = Wire(
         supply,
         {"SYST:ERR?": [[(0.15, b'0,"No error"\n')], [(0.002, b'0,"No error"\n')]]},
         timeout_s=2.0,  # an interrupted answer may take that long; once it has come, the line is in step
-        resync_settle_s=0.03,
-        resync_timeout_s=0.5,
+        **short,
     )
     dev = cls("dev", transport=wire)
     lab, ctx = bench(dev, stop_timeout_s=5.0)
@@ -1566,6 +1572,355 @@ async def test_v2_scpi_emergency_stop_during_a_slow_answer_is_confirmed() -> Non
     assert report["devices"]["dev"] == {"outcome": "stopped"}, report["devices"]
     assert "OUTP OFF" in wire.wire
     assert took < 1.5, took  # not the 2 s that an interrupted answer is waited for at most
+
+
+# ---------------------------------------------------------------- an emergency stop on a pending query
+
+ERR_OK = b'0,"No error"\n'
+ERR_221 = b'-221,"Settings conflict"\n'
+
+#: How the stop comes: the lab's emergency stop (two stop runs at once, then the job's own), or a
+#: cancelled command (its stop section, once).
+HOW = pytest.mark.parametrize("how", ["emergency-stop", "cancelled-command"])
+
+
+async def scpi_stop_on_a_pending_query(
+    script: dict[str, list[list[tuple[float | str, bytes]]]],
+    how: str,
+    *,
+    stray: bytes = b"",
+    text: str | None = None,
+    command: str = "set_output",
+) -> tuple[dict[str, Any], float, list[str]]:
+    """A stop of the SCPI supply while set_output waits for the answer to its SYST:ERR?.
+
+    The transport has its default settings (time limit 2 s, resync_settle_s 0.2, resync_timeout_s 2).
+    ``script`` says how the line answers (see :class:`Wire`); the first SYST:ERR? is the one the
+    stop interrupts.  ``stray`` arrives by itself at the first read that waits after that SYST:ERR?
+    was given up: the transport's resynchronisation before OUTP OFF.  Returns the outcome of the
+    stop (as the emergency stop reports it), how long it took, and what went over the line.
+    ``text``: the driver file instead of scpi_power_supply.yaml, ``command`` run there (without
+    parameters unless it is set_output).
+    """
+    if text is None:
+        cls = load_driver_file(DEFINITIONS / "scpi_power_supply.yaml")
+    else:
+        cls = load_driver(yaml.safe_load(text), source="<test>")
+    supply = ScriptedEmulator({"*IDN?": "ACME,PS,1,1", "SYST:ERR?": '0,"No error"'})
+    wire = Wire(supply, script)
+    dev = cls("dev", transport=wire)
+    assert isinstance(dev, DeclarativeDevice)
+    lab, ctx = bench(dev, stop_timeout_s=5.0)
+    async with lab:
+        params = {"voltage_v": 5, "current_limit_a": 1} if command == "set_output" else {}
+        if how == "emergency-stop":
+            job = asyncio.create_task(lab.execute("dev", command, params, ctx=ctx))
+        else:
+            job = asyncio.create_task(dev.invoke(command, params))
+        async with asyncio.timeout(10):  # SYST:ERR? has gone out, and waits for its answer
+            while "SYST:ERR?" not in wire.wire[1:]:
+                await asyncio.sleep(0.005)
+        if stray:
+            wire.cue(LATE, stray)
+        started = time.perf_counter()
+        if how == "emergency-stop":
+            report = await lab.emergency_stop("test", ctx=CallContext(actor="pat", source="test"))
+            outcome = report["devices"]["dev"]
+            took = time.perf_counter() - started
+            await job
+        else:
+            job.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await job
+            took = time.perf_counter() - started
+            failed = dev.last_error
+            outcome = (
+                {"outcome": "stopped"}
+                if failed is None
+                else {"outcome": "failed", "error": failed["message"]}
+            )
+    return outcome, took, wire.wire
+
+
+@HOW
+async def test_v2_scpi_stop_is_confirmed_when_the_answer_it_interrupted_came_during_the_resynchronisation(
+    how: str,
+) -> None:
+    """The interrupted answer arrives while the transport listens for silence before OUTP OFF.
+
+    The resynchronisation drops it.  Before the fix the driver went on waiting for it for its whole
+    time limit (2 s) before it read the error queue, longer than the stop may take for that (1.5 s):
+    'not confirmed', after 5 s and three stops.
+    """
+    outcome, took, wire = await scpi_stop_on_a_pending_query(
+        {"SYST:ERR?": [[(LATE, ERR_OK)], [(SOON, ERR_OK)]]}, how
+    )
+    assert outcome == {"outcome": "stopped"}, outcome
+    interrupted = wire.index("SYST:ERR?", 1)
+    # OUTP OFF is the first message after the interrupted query (nothing waited before it), and
+    # the error queue is read after it.
+    assert wire[interrupted + 1] == "OUTP OFF" and "SYST:ERR?" in wire[interrupted + 2 :], wire
+    assert took < 1.5, took  # the time the stop may take to read the error queue
+
+
+@HOW
+@pytest.mark.parametrize(("head", "tail"), [(b'0,"No', b' error"\n'), (b'0,"No error"', b"\n")])
+async def test_v2_scpi_stop_is_confirmed_when_the_resynchronisation_dropped_half_the_interrupted_answer(
+    head: bytes, tail: bytes, how: str
+) -> None:
+    """The resynchronisation drops the beginning of the interrupted answer; the rest comes after
+    OUTP OFF, while the driver waits for it.  Together they are the answer: the rest is no line
+    nobody asked for (and the answer is not complete before its line end)."""
+    outcome, _, wire = await scpi_stop_on_a_pending_query(
+        {"SYST:ERR?": [[(LATE, head)], [(SOON, ERR_OK)]], "OUTP OFF": [[(SOON, tail)], []]}, how
+    )
+    assert outcome == {"outcome": "stopped"}, outcome
+    assert wire[wire.index("SYST:ERR?", 1) + 1] == "OUTP OFF"
+
+
+@HOW
+@pytest.mark.parametrize(
+    ("owed", "own", "stopped"),
+    [(ERR_OK, ERR_221, False), (ERR_221, ERR_OK, True)],
+    ids=["owed-would-confirm-a-refused-stop", "owed-would-fail-a-good-stop"],
+)
+async def test_v2_scpi_an_answer_that_comes_after_the_resynchronisation_is_not_the_stops(
+    owed: bytes, own: bytes, stopped: bool, how: str
+) -> None:
+    """The interrupted SYST:ERR? is answered only after OUTP OFF went out (while the driver waits).
+
+    That answer belongs to the command, not to the stop: the stop's own SYST:ERR? decides.
+    """
+    outcome, _, wire = await scpi_stop_on_a_pending_query(
+        {"SYST:ERR?": [[], [(SOON, own)], [(SOON, ERR_OK)]], "OUTP OFF": [[(SOON, owed)], []]}, how
+    )
+    if stopped:
+        assert outcome == {"outcome": "stopped"}, outcome
+    else:
+        assert outcome["outcome"] == "failed" and "SCPI error -221" in outcome["error"], outcome
+    assert wire[wire.index("SYST:ERR?", 1) + 1] == "OUTP OFF"
+
+
+@HOW
+@pytest.mark.parametrize("where", ["resynchronisation", "drain"])
+async def test_v2_scpi_a_line_nobody_asked_for_is_not_taken_for_the_interrupted_answer(
+    where: str, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'SRQ' comes while the answer to the interrupted SYST:ERR? is still to come - during the
+    resynchronisation before OUTP OFF, or while the driver waits for that answer before it reads
+    the error queue.  It has not the answer's shape, so the driver goes on waiting; the answer comes
+    only when the next SYST:ERR? is written, ahead of that one's own answer (-221: the stop was
+    refused).  Taking 'SRQ' for the answer would make the old answer confirm the stop.
+    """
+    monkeypatch.setattr("labmux.declarative._STOP_DRAIN_S", 0.6)  # a short test: 2 s are waited for
+    script: dict[str, list[list[tuple[float | str, bytes]]]] = {
+        "SYST:ERR?": [[], [(SOON, ERR_OK), (SOON, ERR_221)], [(SOON, ERR_OK)]]
+    }
+    if where == "drain":
+        script["OUTP OFF"] = [[(SOON, b"SRQ\n")], []]
+    outcome, _, wire = await scpi_stop_on_a_pending_query(
+        script, how, stray=b"SRQ\n" if where == "resynchronisation" else b""
+    )
+    assert outcome["outcome"] == "failed", outcome
+    assert "could not be read within 0.6 s after the stop steps" in outcome["error"], outcome
+    assert "OUTP OFF" in wire
+
+
+def stop_query_supply() -> str:
+    """The SCPI supply with a stop that confirms itself with a query (OUTP:STAT? must say 0)."""
+    raw = yaml.safe_load((DEFINITIONS / "scpi_power_supply.yaml").read_text())
+    raw.pop("checks")
+    raw["stop"] = [{"send": "OUTP OFF"}, {"query": "OUTP:STAT?", "expect": "0"}]
+    return yaml.safe_dump(raw)
+
+
+def scpi_with_an_unshaped_query() -> str:
+    """The SCPI supply with a command whose last query has neither expect: nor parse:."""
+    text = (DEFINITIONS / "scpi_power_supply.yaml").read_text()
+    raw = yaml.safe_load(text)
+    raw.pop("checks")
+    raw["extensions"] = {
+        "commands": {
+            "show": {
+                "description": "Show a text, then read one entry of the error queue.",
+                "risk": "low",
+                "steps": [{"send": "DISP:TEXT HI"}, {"query": "SYST:ERR?"}],
+            }
+        }
+    }
+    return yaml.safe_dump(raw)
+
+
+@HOW
+async def test_v2_scpi_a_line_nobody_asked_for_is_no_answer_to_a_query_of_unknown_shape(
+    how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The interrupted query has no expect: or parse:, so any line could be its answer - and 'SRQ',
+    sent by itself, is dropped while the transport resynchronises before OUTP OFF.  That is no
+    sign that the answer has come: it comes with the stop's own SYST:ERR?, ahead of that one's
+    answer (-221: the stop was refused), and must not confirm the stop."""
+    monkeypatch.setattr("labmux.declarative._STOP_DRAIN_S", 0.6)  # a short test: 2 s are waited for
+    outcome, _, wire = await scpi_stop_on_a_pending_query(
+        {"SYST:ERR?": [[], [(SOON, ERR_OK), (SOON, ERR_221)], [(SOON, ERR_OK)]]},
+        how,
+        stray=b"SRQ\n",
+        text=scpi_with_an_unshaped_query(),
+        command="show",
+    )
+    assert outcome["outcome"] == "failed", outcome
+    assert "could not be read within 0.6 s after the stop steps" in outcome["error"], outcome
+    assert wire[wire.index("SYST:ERR?") + 1] == "OUTP OFF", wire
+
+
+@HOW
+async def test_v2_scpi_a_line_nobody_asked_for_and_then_the_answer_the_stop_waits_for(how: str) -> None:
+    """'SRQ' during the resynchronisation, the interrupted answer after it: the error queue decides."""
+    outcome, _, _ = await scpi_stop_on_a_pending_query(
+        {"SYST:ERR?": [[], [(SOON, ERR_221)], [(SOON, ERR_OK)]], "OUTP OFF": [[(SOON, ERR_OK)], []]},
+        how,
+        stray=b"SRQ\n",
+    )
+    assert outcome["outcome"] == "failed" and "SCPI error -221" in outcome["error"], outcome
+
+
+@HOW
+async def test_v2_scpi_a_resynchronisation_that_ends_in_the_middle_of_a_line_is_no_sign_of_the_answer(
+    how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The resynchronisation before OUTP OFF drops a whole line of the answer's shape - and then the
+    beginning of another ('SR'), whose rest comes later.  The line is not in step: the driver goes
+    on waiting, and the rest ('Q') does not become the answer to the stop's SYST:ERR?."""
+    monkeypatch.setattr("labmux.declarative._STOP_DRAIN_S", 0.6)  # a short test: 2 s are waited for
+    outcome, _, wire = await scpi_stop_on_a_pending_query(
+        {"SYST:ERR?": [[], [(SOON, b"Q\n"), (SOON, ERR_OK)], [(SOON, ERR_OK)]]}, how, stray=ERR_OK + b"SR"
+    )
+    assert outcome["outcome"] == "failed", outcome
+    assert "could not be read within 0.6 s after the stop steps" in outcome["error"], outcome
+    assert wire[wire.index("SYST:ERR?", 1) + 1] == "OUTP OFF", wire
+
+
+async def test_v2_a_hurried_stop_query_makes_nothing_a_resynchronisation_dropped_count() -> None:
+    """A read times out; its answer is dropped while the transport resynchronises before OUTP OFF.
+    The stop is then hurried before its stop query: OUTP:STAT? is written without waiting for its
+    answer, which comes 0.3 s later.  Which line answers which can no longer be told, so the next
+    read waits for that answer too, and does not take it for its own."""
+    cls = load_driver(yaml.safe_load(stop_query_supply()), source="<test>")
+    supply = ScriptedEmulator({"*IDN?": "ACME,PS,1,1", "SYST:ERR?": '0,"No error"'})
+    wire = Wire(
+        supply,
+        {"MEAS:VOLT?": [[(LATE, b"12.5\n")], [(0.35, b"12.5\n")]], "OUTP:STAT?": [[(0.3, b"1\n")]]},
+        timeout_s=0.5,
+        resync_settle_s=0.05,
+        resync_timeout_s=0.5,
+    )
+    dev = cls("dev", transport=wire)
+    await dev.connect()
+    with pytest.raises(CommandTimeoutError):
+        await dev.read("output_voltage_v")
+    stop = asyncio.create_task(dev.stop())
+    write = wire._write
+
+    async def hurry_after_outp_off(data: bytes) -> None:
+        await write(data)
+        if data.startswith(b"OUTP OFF"):
+            asyncio.get_running_loop().call_soon(stop.cancel)  # while it waits before OUTP:STAT?
+
+    vars(wire)["_write"] = hurry_after_outp_off
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+    assert wire.wire[-2:] == ["OUTP OFF", "OUTP:STAT?"], wire.wire
+    assert await dev.read("output_voltage_v") == 12.5  # not 1.0, the answer to OUTP:STAT?
+
+
+async def test_v2_a_second_reply_owed_makes_nothing_a_resynchronisation_dropped_count() -> None:
+    """Two replies are owed (a stop query was written while the reply to an interrupted query was
+    still owed): which line answers which cannot be told, so a line of the right shape that a
+    resynchronisation drops cuts the wait for neither of them."""
+    dev, wire, _ = namur(timeout_s=1.0)
+    await dev.connect()
+    shape = dev._lm().properties["temperature_c"].parse
+    dev._lm_owe(wire, 1.0, (shape,))  # an interrupted read of temperature_c...
+    dev._lm_owe(wire, 1.0, (shape,))  # ...and a second request, written without waiting for it
+    wire._stale = True
+    wire.cue(SOON, b"23.5 2\r\n")  # one of the two answers: dropped by the resynchronisation
+    await wire.send("STOP_1")
+    assert wire.dropped_in_resync(wire.resync_mark() - 1) == b"23.5 2\r\n"
+    limits = waits(wire)
+    await dev._lm_settle(wire)
+    assert limits[:1] == [1.0], limits  # the whole time the replies were given, not the settle time
+
+
+@HOW
+@pytest.mark.parametrize("interrupted", ["answered-during-the-resynchronisation", "never-answered"])
+async def test_v2_scpi_a_stop_whose_error_queue_cannot_be_read_is_not_confirmed(
+    interrupted: str, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop's own SYST:ERR? is never answered: whatever became of the interrupted one, the stop
+    is not confirmed.  When the interrupted answer came during the resynchronisation, the stop asks
+    (and gets no answer); when it never came, the stop is still waiting for it and never asks."""
+    monkeypatch.setattr("labmux.declarative._STOP_DRAIN_S", 0.6)
+    answered = interrupted == "answered-during-the-resynchronisation"
+    first = [(LATE, ERR_OK)] if answered else []
+    outcome, _, wire = await scpi_stop_on_a_pending_query({"SYST:ERR?": [first, []]}, how)
+    assert outcome["outcome"] == "failed", outcome
+    assert "could not be read within 0.6 s after the stop steps" in outcome["error"], outcome
+    assert ("SYST:ERR?" in wire[wire.index("OUTP OFF") :]) == answered, wire
+
+
+def waits(wire: Wire) -> list[float]:
+    """Record the time limit of every read of one byte from ``wire`` that waits (as _lm_settle does)."""
+    limits: list[float] = []
+    read_exactly = wire.read_exactly
+
+    async def spy(count: int, *, timeout_s: float | None = None) -> bytes:
+        if timeout_s:
+            limits.append(timeout_s)
+        return await read_exactly(count, timeout_s=timeout_s)
+
+    vars(wire)["read_exactly"] = spy
+    return limits
+
+
+@pytest.mark.parametrize("stray", [False, True], ids=["answer-first", "other-line-first"])
+async def test_v2_a_read_after_a_timed_out_read_waits_for_the_late_answer_not_for_any_line(
+    stray: bool,
+) -> None:
+    """IN_PV_2 is answered only after its read gave up (1 s): at the next read's wait for silence.
+
+    Once the late answer has come the wait is cut to the settle time, as before.  A line of another
+    shape first cuts nothing: the answer is still to come.
+    """
+    dev, wire, _ = namur(
+        {"IN_PV_2": [[(LATE, b"STATUS OK\r\n")] * stray + [(LATE, b"99.0 2\r\n")], [(SOON, b"23.5 2\r\n")]]}
+    )
+    wire.timeout_s = 1.0
+    await dev.connect()
+    with pytest.raises(CommandTimeoutError):
+        await dev.read("temperature_c")
+    limits = waits(wire)
+    assert await dev.read("temperature_c") == 23.5  # its own answer, not the late one
+    assert limits == [1.0] * (1 + stray) + [0.03], limits
+
+
+async def test_v2_a_read_after_a_stop_whose_resynchronisation_dropped_the_late_answer_does_not_wait_for_it() -> (
+    None
+):
+    """set_temperature's read-back (IN_SP_1) is cancelled; its answer comes, and is dropped, while the
+    transport resynchronises before STOP_1.  The next read does not wait 1 s for it again."""
+    dev, wire, _ = namur({"IN_SP_1": [[(LATE, b"60.0 1\r\n")], [(SOON, b"60.0 1\r\n")]]}, timeout_s=1.0)
+    vars(dev)["_sleep"] = lambda seconds: asyncio.sleep(0)
+    await dev.connect()
+    job = asyncio.create_task(dev.invoke("set_temperature", {"temperature_c": 60}))
+    async with asyncio.timeout(10):
+        while "IN_SP_1" not in wire.wire:
+            await asyncio.sleep(0.005)
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    assert wire.wire[-2:] == ["STOP_1", "STOP_4"] and dev.last_error is None, dev.last_error
+    limits = waits(wire)
+    assert await dev.read("temperature_c") == 23.5
+    assert limits[:1] == [0.03], limits  # the settle time, not the 1 s the answer was given
 
 
 def test_v2_state_that_only_another_command_returns_is_not_sent() -> None:

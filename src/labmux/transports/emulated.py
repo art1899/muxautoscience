@@ -153,16 +153,18 @@ class EmulatedTransport(StreamTransport):
         del self._buffer[:count]
         return data
 
-    async def _discard_input(self) -> None:
+    async def _discard_input(self) -> bytes | None:
+        dropped = bytes(self._buffer)
         self._buffer.clear()
+        return dropped
 
-    async def _resync(self) -> None:
+    async def _resync(self) -> bytes | None:
         # An emulator speaks only while it is written to: whatever it will ever
         # say to an exchange that was cut short is in the buffer already.
         # Emptying the buffer is the whole resynchronisation, and no time
         # passes - which keeps tests and rehearsals fast.  A subclass that
         # delivers replies later by itself has to wait for them here.
-        await self._discard_input()
+        return await self._discard_input()
 
     def describe(self) -> dict[str, Any]:
         return {"type": "emulated", "emulator": type(self.emulator).__name__}

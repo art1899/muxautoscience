@@ -1876,6 +1876,12 @@ class DeclarativeDevice(Device):
     #: After a reply that did not come: how long the line must be silent
     #: before the next request (0 = the line is in step).
     _lm_late: float
+    #: What is known about that reply: the transport's resynchronisation mark
+    #: when it went missing (``None``: nothing to rely on - several replies are
+    #: owed, or a stop wrote without waiting for answers), and the shapes it
+    #: may have (``None``: any line).  See :meth:`_lm_settle`.
+    _lm_late_mark: int | None
+    _lm_late_shapes: tuple[_Pattern, ...] | None
     #: Property reads on the line now, each in a task of its own that a stop interrupts.
     _lm_reading: set[asyncio.Task[Any]]
     #: Those of them that a stop interrupted.
@@ -1910,7 +1916,7 @@ class DeclarativeDevice(Device):
     def setup(self) -> None:
         program = self._lm()
         self._lm_state = dict(program.state)
-        self._lm_late = 0.0
+        self._lm_in_step()
         self._lm_reading = set()
         self._lm_interrupted = set()
         for name, spec in program.ext_commands.items():
@@ -1945,7 +1951,7 @@ class DeclarativeDevice(Device):
     async def on_connect(self) -> None:
         # State describes what labmux did since connecting; a new connection starts afresh.
         self._lm_state = dict(self._lm().state)
-        self._lm_late = 0.0
+        self._lm_in_step()
 
     def resolve(self, command: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
         resolved = super().resolve(command, params)
@@ -1964,7 +1970,7 @@ class DeclarativeDevice(Device):
         text, shown = self._lm_render(ident.template, env, {}, "identify.query")
         # Checked within the exchange: a reply that does not fit leaves the line to be resynchronised.
         async with transport.exclusive():
-            reply = await self._lm_ask(transport, text, ident.timeout_s)
+            reply = await self._lm_ask(transport, text, ident.timeout_s, shapes=(ident.parse,))
             return self._lm_identity(reply, shown)
 
     def _lm_identity(self, reply: str, shown: str) -> dict[str, Any]:
@@ -2323,7 +2329,9 @@ class DeclarativeDevice(Device):
                     safe.failures.append(exc)  # the message goes out all the same
                 try:
                     # What is waiting unread belongs to whatever went before: ask() drops it.
-                    reply = await self._lm_ask(transport, text, limit, settle=False)
+                    reply = await self._lm_ask(
+                        transport, text, limit, settle=False, shapes=(step.expect, step.parse)
+                    )
                 except CommandTimeoutError:
                     safe.sent.append(shown)
                     raise
@@ -2372,7 +2380,9 @@ class DeclarativeDevice(Device):
             safe.position = len(safe.steps)
         if safe.unconfirmed:
             # Their answers (or refusals) are on the way to nobody: listen before the next request.
+            # Several may come, of any shape: none of them can be told from another's.
             self._lm_late = max(self._lm_late, _LATE_QUIET_STOP_S)
+            self._lm_late_mark = self._lm_late_shapes = None
         safe.failures.append(
             CommandTimeoutError(
                 f"{self.id}: the time for stopping ran out before the instrument had confirmed the stop "
@@ -2443,7 +2453,7 @@ class DeclarativeDevice(Device):
             assert step.template is not None
             text, shown = self._lm_render(step.template, env, step.maps, f"{step.path}.query")
             run.touched = True
-            reply = await self._lm_ask(transport, text, step.timeout_s)
+            reply = await self._lm_ask(transport, text, step.timeout_s, shapes=(step.expect, step.parse))
             run.sent.append(shown)
             self._lm_reply(step, step.path, shown, reply, env, run.sent)
         elif step.kind == "wait":
@@ -2500,7 +2510,9 @@ class DeclarativeDevice(Device):
             # One exchange per poll, checked within it: a reply that does not fit leaves the line
             # to be resynchronised before the next poll or command.
             async with transport.exclusive():
-                reply = await self._lm_ask(transport, text, step.timeout_s)
+                reply = await self._lm_ask(
+                    transport, text, step.timeout_s, shapes=(until.expect, until.parse)
+                )
                 self._lm_reply(until, f"{step.path}.until", shown, reply, env, run.sent)
                 done = _truth(self._lm_eval(until.done, env, f"{step.path}.until.done"))
             if done:
@@ -2630,6 +2642,7 @@ class DeclarativeDevice(Device):
         timeout_s: float | None,
         *,
         settle: bool = True,
+        shapes: tuple[_Pattern | None, ...] = (),
     ) -> str:
         """Write a query and return its one-line reply.
 
@@ -2639,7 +2652,9 @@ class DeclarativeDevice(Device):
         so :meth:`StreamTransport.ask` drops it.  Call it within an
         ``exclusive()`` block together with the checks of the reply: a reply
         that does not fit then ends the exchange with an error, and the
-        transport resynchronises before the next request.
+        transport resynchronises before the next request.  ``shapes``: what
+        the reply may look like (``expect:``/``parse:``; none known: any line),
+        for telling a late reply from a line nobody asked for.
         """
         limit = transport.timeout_s if timeout_s is None else timeout_s
         if settle:
@@ -2649,15 +2664,67 @@ class DeclarativeDevice(Device):
             reply = await transport.ask(text, timeout_s=timeout_s)
         except CommandTimeoutError:
             # The answer may still come: it must not be taken for the next one.
-            self._lm_late = min(max(float(limit), 0.05), _LATE_QUIET_MAX_S)
+            self._lm_owe(transport, limit, shapes)
             raise
         except CommunicationError as exc:
             _trim(exc)
             raise
         except asyncio.CancelledError:
-            self._lm_late = min(max(float(limit), 0.05), _LATE_QUIET_MAX_S)
+            self._lm_owe(transport, limit, shapes)
             raise
         return reply
+
+    def _lm_owe(self, transport: StreamTransport, limit: float, shapes: tuple[_Pattern | None, ...]) -> None:
+        """A query was left without its reply, which may still come: see :meth:`_lm_settle`."""
+        if self._lm_late > 0:
+            # Another reply is owed already: which line answers which cannot be told.
+            self._lm_late_mark = self._lm_late_shapes = None
+        else:
+            self._lm_late_mark = transport.resync_mark()
+            self._lm_late_shapes = tuple(shape for shape in shapes if shape is not None) or None
+        self._lm_late = min(max(float(limit), 0.05), _LATE_QUIET_MAX_S)
+
+    def _lm_in_step(self) -> None:
+        """No reply is owed any more."""
+        self._lm_late = 0.0
+        self._lm_late_mark = self._lm_late_shapes = None
+
+    def _lm_may_answer(self, line: str) -> bool:
+        """Whether ``line`` has the shape of the reply still owed, or of an error reply."""
+        shapes = self._lm_late_shapes
+        if shapes is None:
+            return True
+        return any(shape.match(line) is not None for shape in shapes) or any(
+            rule.pattern.match(line) is not None for rule in self._lm().error_rules
+        )
+
+    def _lm_resynchronised(self, transport: StreamTransport) -> tuple[bool, str | None]:
+        """What the transport's resynchronisations since the owed reply went missing threw away.
+
+        Whether the first of them dropped that reply: whole lines only, at
+        least one of its shape.  A reply without a known shape (a query
+        without ``expect:`` or ``parse:``) is never found there: any line
+        would pass for it, a line the instrument sent by itself too.  And the
+        beginning of a line that the latest of them dropped, whose rest comes
+        next (``""``: none, or none ran; ``None``: not known).  Nothing is
+        known when the reply is not (``_lm_late_mark``) or the transport
+        cannot tell what it dropped.
+        """
+        mark = self._lm_late_mark
+        if mark is None:
+            return False, None
+        now = transport.resync_mark()
+        if now == mark:
+            return False, ""
+        term = transport.read_termination
+        first = transport.dropped_in_resync(mark)
+        came = False
+        if first is not None and self._lm_late_shapes is not None:
+            *lines, rest = first.decode(transport.encoding, "replace").split(term)
+            came = not rest and any(self._lm_may_answer(line) for line in lines)
+        last = transport.dropped_in_resync(now - 1)
+        head = None if last is None else last.decode(transport.encoding, "replace").rpartition(term)[2]
+        return came, head
 
     async def _lm_unasked(self, transport: StreamTransport) -> None:
         """Before a query: drop a line that has begun to arrive unasked - all of it.
@@ -2707,21 +2774,35 @@ class DeclarativeDevice(Device):
         The transport resynchronises too before it writes, by a short
         silence; this waits for as long as the missing reply was given, which
         is what the driver knows about how late its instrument can be.
+
+        Once a line that can be that reply has come - whole, and of its shape
+        (:meth:`_lm_may_answer`) - the line need only be quiet for the
+        transport's settle time.  That holds for a line dropped here and for
+        one that the transport's resynchronisation dropped since the reply
+        went missing (an emergency stop writes without waiting for this, see
+        :meth:`StreamTransport.dropped_in_resync`).  A line of another shape,
+        or the beginning of one, shortens nothing: the reply may still come.
         """
         quiet = self._lm_late
         if quiet <= 0:
             return
         if longest_s is not None:
             quiet = min(quiet, longest_s)
+        settled = max(transport.resync_settle_s, 0.01)
+        # head: the beginning of a line that a resynchronisation dropped, whose rest comes first here.
+        came, head = self._lm_resynchronised(transport)
+        if came:
+            quiet = min(quiet, settled)  # the reply came, and went, during a resynchronisation
         started = time.monotonic()
         dropped = 0
         while True:
+            line: str | None = None
             try:
                 # A line that has begun counts, even if it ends after the quiet period: its tail
                 # must not become the answer to the next request.
                 first = await transport.read_exactly(1, timeout_s=quiet)
                 if first:
-                    await self._lm_rest_of_line(transport, bytes(first), "a late reply", quiet)
+                    line = await self._lm_rest_of_line(transport, bytes(first), "a late reply", quiet)
             except CommandTimeoutError:
                 break  # silent for the whole period
             except NotImplementedError:
@@ -2735,9 +2816,13 @@ class DeclarativeDevice(Device):
                     _trim(exc)
                     raise
             dropped += 1
-            # One request was left without its answer: once a line has come, it most likely was
-            # that answer, and the line need only be quiet for the transport's settle time.
-            quiet = min(quiet, max(transport.resync_settle_s, 0.01))
+            # One request was left without its answer: once a line of its shape has come, it most
+            # likely was that answer, and the line need only be quiet for the transport's settle
+            # time.  (A line too garbled to tell counts, and so does any line where nothing is known
+            # about what came before it.)
+            if head is None or line is None or self._lm_may_answer(head + line):
+                quiet = min(quiet, settled)
+            head = ""
             if dropped >= 32 or time.monotonic() - started > 4 * self._lm_late + 1.0:
                 raise CommunicationError(
                     f"{self.id}: the instrument keeps sending lines nobody asked for, so its answers "
@@ -2745,7 +2830,7 @@ class DeclarativeDevice(Device):
                     hint="An instrument that streams readings by itself must be switched to polled "
                     "(query/response) operation. Check it in person.",
                 )
-        self._lm_late = 0.0
+        self._lm_in_step()
 
     def _lm_reply(
         self,
@@ -2826,7 +2911,7 @@ class DeclarativeDevice(Device):
         entries = 0
         async with transport.exclusive():
             for _ in range(queue.max_reads):
-                reply = await self._lm_ask(transport, text, queue.timeout_s)
+                reply = await self._lm_ask(transport, text, queue.timeout_s, shapes=(queue.parse,))
                 self._lm_check_reply(reply, shown, "errors.after_command")
                 found = queue.parse.match(reply)
                 if found is None:
@@ -2902,7 +2987,7 @@ class DeclarativeDevice(Device):
         # Checked and converted within the exchange: a reply that does not fit - an extra line,
         # an answer to something else - leaves the line to be resynchronised before the next one.
         async with transport.exclusive():
-            reply = await self._lm_ask(transport, text, prop.timeout_s)
+            reply = await self._lm_ask(transport, text, prop.timeout_s, shapes=(prop.parse,))
             return self._lm_value(prop, reply, shown, env)
 
     def _lm_value(self, prop: _Property, reply: str, shown: str, env: dict[str, Any]) -> Any:

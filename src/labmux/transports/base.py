@@ -36,6 +36,7 @@ instrument says to that must not be another command's reply.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import contextvars
 import inspect
@@ -55,6 +56,9 @@ _NOT_RESYNCHRONISED = (
     "nothing was sent, because the transport could not be resynchronised after an exchange that was cut short"
 )
 _CHECK = "Check the instrument and its connection, then reconnect the device."
+#: The most bytes a resynchronisation keeps an account of (see
+#: :meth:`StreamTransport.dropped_in_resync`); one that drops more reports that it cannot tell.
+DROPPED_KEPT_MAX = 4096
 #: How much of what an instrument sent is quoted in a message.
 _EXCERPT_BYTES = 200
 
@@ -415,6 +419,10 @@ class StreamTransport(BaseTransport):
         self._resyncing = False
         #: The connection was opened out of step: its first resynchronisation may fail.
         self._lenient = False
+        #: Resynchronisations begun so far, and what the latest of them threw away
+        #: (see :meth:`dropped_in_resync`).
+        self._resyncs = 0
+        self._resync_drops: collections.deque[tuple[int, bytes | None]] = collections.deque(maxlen=8)
 
     def _opened(self) -> None:
         self._lenient = self._stale
@@ -432,15 +440,18 @@ class StreamTransport(BaseTransport):
     async def _read_exactly(self, count: int) -> bytes: ...
 
     @abstractmethod
-    async def _discard_input(self) -> None:
-        """Drop every byte that has arrived and was not read.
+    async def _discard_input(self) -> bytes | None:
+        """Drop every byte that has arrived and was not read, and return them.
 
         Required: a transport that cannot throw input away cannot be brought
         back into step after an exchange was cut short.  Must return promptly
-        and must not wait for more to arrive.
+        and must not wait for more to arrive.  Returning ``None`` means that
+        the transport cannot tell what it dropped; a resynchronisation that
+        used it then reports that it cannot tell either (see
+        :meth:`dropped_in_resync`).
         """
 
-    async def _resync(self) -> None:
+    async def _resync(self) -> bytes | None:
         """Bring the line back into step after an exchange was cut short.
 
         The default knows nothing about the protocol: it discards what has
@@ -464,30 +475,42 @@ class StreamTransport(BaseTransport):
         sequence number, a device clear).  An override may use the transport's
         own methods (``send``, ``receive``, ...); those calls are not
         resynchronised again.  It is called with the transport held.
+
+        It returns every byte it threw away, in the order they arrived, or
+        ``None`` when it cannot tell (an override that returns nothing).  A
+        driver that gave up on an answer learns from this whether the answer
+        has come and gone (see :meth:`dropped_in_resync`); ``None`` tells it
+        nothing, which is always safe.
         """
+        dropped: bytearray | None = bytearray()
         while True:
-            await self._discard_input()
+            dropped = dropped_too(dropped, await self._discard_input())
             self.current_timeout_s = self.resync_settle_s
             try:
                 async with asyncio.timeout(self.resync_settle_s):
-                    await self._listen()
+                    dropped = dropped_too(dropped, await self._listen())
             except TimeoutError:
                 # An event loop that wakes up late (on a busy computer) handles the arrival of a
                 # byte and the end of the settle period in the same pass, and then the time limit
                 # wins over the read that had its byte: the byte is still waiting.  Silence is a
                 # settle period without a byte, so look once more before believing in it.
-                if not await self._waiting():
-                    return  # a whole settle period without a byte
+                waiting = await self._waiting()
+                if waiting is None:
+                    return None if dropped is None else bytes(dropped)  # a whole settle period without a byte
+                dropped = dropped_too(dropped, waiting)
 
-    async def _listen(self) -> None:
-        """Wait for the next byte, or the next line where bytes cannot be read one by one."""
+    async def _listen(self) -> bytes:
+        """Wait for the next byte, or the next line where bytes cannot be read one by one; return it."""
         try:
-            await self._read_exactly(1)
+            return await self._read_exactly(1)
         except NotImplementedError:
-            await self._read_until(self.read_termination.encode(self.encoding))
+            return await self._read_until(self.read_termination.encode(self.encoding))
 
-    async def _waiting(self) -> bool:
-        """Whether input is waiting already: a read for it completes without waiting for more."""
+    async def _waiting(self) -> bytes | None:
+        """Input that is waiting already, read by a read that completes without waiting for more.
+
+        ``None`` when there is none.  What the read took is gone from the input.
+        """
         probe = asyncio.ensure_future(self._listen())
         probe.add_done_callback(lambda task: task.cancelled() or task.exception())
         try:
@@ -501,9 +524,8 @@ class StreamTransport(BaseTransport):
             probe.cancel()
             raise
         if probe.cancelled():
-            return False
-        probe.result()  # a read that failed: the line is not in a state to be written to
-        return True
+            return None
+        return probe.result()  # a read that failed raises: the line is not in a state to be written to
 
     def _late_resync_account(self) -> CommunicationError | None:
         """Why :meth:`_resync` had not finished when ``resync_timeout_s`` ran out, if the transport knows.
@@ -579,12 +601,37 @@ class StreamTransport(BaseTransport):
         self._stale = False
         self._unanswered = False
 
+    def resync_mark(self) -> int:
+        """A mark for :meth:`dropped_in_resync`: the resynchronisation that begins next."""
+        return self._resyncs
+
+    def dropped_in_resync(self, mark: int) -> bytes | None:
+        """What the resynchronisation that began at ``mark`` threw away (see :meth:`resync_mark`).
+
+        ``b""`` when it threw nothing away.  ``None`` when there is nothing to
+        tell: it has not run yet, it did not end in step (it failed or was
+        cancelled), the transport could not tell what it dropped
+        (:meth:`_resync`), or it was too long ago.  A driver that gave up on an
+        answer may count a line found here as that answer only when the line
+        is whole and has the shape the answer would have: this tells what was
+        dropped, not why it was sent.
+        """
+        for began, dropped in self._resync_drops:
+            if began == mark:
+                return dropped
+        return None
+
     async def _resynchronise(self) -> None:
         """Run :meth:`_resync` within its time limit; every failure is a ``CommunicationError``."""
         self._resyncing = True
+        began = self._resyncs
+        self._resyncs += 1
+        record: bytes | None = None  # what it dropped, once it has ended in step
         try:
             async with asyncio.timeout(self.resync_timeout_s):
-                await self._resync()
+                dropped = await self._resync()
+            if isinstance(dropped, (bytes, bytearray)) and len(dropped) <= DROPPED_KEPT_MAX:
+                record = bytes(dropped)
         except TimeoutError:
             account = self._late_resync_account()
             if account is not None:
@@ -617,6 +664,7 @@ class StreamTransport(BaseTransport):
             ) from exc
         finally:
             self._resyncing = False
+            self._resync_drops.append((began, record))
 
     def _cut_short(self, writing: bool) -> None:
         """An operation ended without its result: is a reply now on its way to nobody?"""
@@ -730,3 +778,13 @@ class StreamTransport(BaseTransport):
 
     def describe(self) -> dict[str, Any]:
         return {"type": type(self).__name__, "timeout_s": self.timeout_s}
+
+
+def dropped_too(dropped: bytearray | None, more: object) -> bytearray | None:
+    """``dropped`` with ``more`` added; ``None`` (cannot tell) once either cannot tell, or past the limit."""
+    if dropped is None or not isinstance(more, (bytes, bytearray)):
+        return None
+    if len(dropped) + len(more) > DROPPED_KEPT_MAX:
+        return None
+    dropped += more
+    return dropped

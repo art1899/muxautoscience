@@ -56,7 +56,7 @@ from labmux.errors import (
     DriverError,
     LabmuxError,
 )
-from labmux.transports.base import StreamTransport
+from labmux.transports.base import StreamTransport, dropped_too
 
 __all__ = ["VisaTransport"]
 
@@ -451,8 +451,8 @@ class _Session:
             self.ended = False
         return data
 
-    def _drop(self) -> int:
-        dropped = len(self.buffer)
+    def _drop(self) -> bytes:
+        dropped = bytes(self.buffer)
         self.buffer.clear()
         self.ended = False
         return dropped
@@ -816,7 +816,7 @@ class _Session:
         self._drop()
         self._unasked = self._current
 
-    async def resync(self, quiet_s: float, budget_s: float) -> None:
+    async def resync(self, quiet_s: float, budget_s: float) -> bytes | None:
         """Bring the session back into step with the instrument after an exchange was cut short.
 
         VISA cannot say whether a reply is still waiting in the instrument; the only way to find
@@ -824,7 +824,9 @@ class _Session:
         silent for ``quiet_s``.  It writes nothing.  A call that an earlier caller gave up on is
         waited for first; all of it together may take ``budget_s``.
 
-        Raises when the session is not back in step: the caller must not write then.
+        Returns what it threw away (``None``: more than is worth an account), the bytes that
+        the call an earlier caller gave up on brought included.  Raises when the session is not
+        back in step: the caller must not write then.
         """
         what = "resynchronising"
         self._check(what)
@@ -832,7 +834,9 @@ class _Session:
         deadline = started + budget_s
         self._unasked = None
         await self._settle(deadline, what)
-        dropped = self._drop()
+        data = self._drop()
+        dropped = len(data)
+        account = dropped_too(bytearray(), data)
         while not self.settled:
             try:
                 # The read is told to give up after quiet_s, but only the VISA library can make
@@ -855,7 +859,9 @@ class _Session:
                 # silence.  That is no reason to refuse the next exchange.
                 _log.debug("VISA resource %s: resynchronising read failed: %s", self.name, exc.message)
                 break
-            dropped += self._drop()
+            data = self._drop()
+            dropped += len(data)
+            account = dropped_too(account, data)
             if not more:
                 break
             if self.loop.time() + quiet_s > deadline:
@@ -869,6 +875,7 @@ class _Session:
             _log.info(
                 "VISA resource %s: discarded %d bytes left over from an earlier exchange", self.name, dropped
             )
+        return None if account is None else bytes(account)
 
 
 class VisaTransport(StreamTransport):
@@ -1116,13 +1123,13 @@ class VisaTransport(StreamTransport):
         if session is not None:
             session.discard()
 
-    async def _resync(self) -> None:
+    async def _resync(self) -> bytes | None:
         # The base class knows when an exchange was cut short - also across a reconnect, which does
         # not empty the instrument's output queue - and calls this before the next write.  Returning
         # tells it that the instrument is back in step, so everything else has to raise.
         session = self._live("resynchronising")
         session.busy = None
-        await session.resync(self.resync_settle_s, _RESYNC_SHARE * self.resync_timeout_s)
+        return await session.resync(self.resync_settle_s, _RESYNC_SHARE * self.resync_timeout_s)
 
     def _late_resync_account(self) -> CommunicationError | None:
         # The session's share of resync_timeout_s ran out as well (see _Session.resync): its account

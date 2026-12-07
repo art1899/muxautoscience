@@ -225,11 +225,13 @@ class Inbox:
         if error is not None:
             raise error
 
-    def clear(self) -> None:
-        """Drop everything that has arrived and has not been read."""
+    def clear(self) -> bytes:
+        """Drop everything that has arrived and has not been read, and return it."""
+        dropped = bytes(self._data)
         self._data.clear()
         self._searched = 0
         self._balance()
+        return dropped
 
     async def read_until(self, terminator: bytes) -> bytes:
         """Return the bytes up to and including ``terminator``."""

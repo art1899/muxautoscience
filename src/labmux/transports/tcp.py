@@ -46,7 +46,7 @@ from typing import Any
 
 from labmux.errors import CommandTimeoutError, CommunicationError
 from labmux.transports._stream import ONE_LOOP, Inbox, Settings
-from labmux.transports.base import StreamTransport
+from labmux.transports.base import StreamTransport, dropped_too
 
 __all__ = ["TcpTransport"]
 
@@ -228,8 +228,8 @@ class _Connection:
         # the bytes that were still waiting go with it.  That is not a command that went out.
         self.inbox.check()
 
-    async def discard(self) -> None:
-        """Drop every byte that has arrived so far, wherever it is by now.
+    async def discard(self) -> bytes | None:
+        """Drop every byte that has arrived so far, wherever it is by now, and return them.
 
         Arrived bytes can be in three places: in the inbox, in the stream reader
         (with the pump already woken to fetch them), and in the operating
@@ -237,12 +237,13 @@ class _Connection:
         last ones are the dangerous ones - a late reply sitting there would be
         delivered right after the next command is written.  So: ask the
         operating system, let the event loop run once, drop what turned up,
-        and repeat until a pass finds nothing anywhere.
+        and repeat until a pass finds nothing anywhere.  ``None`` when more was
+        dropped than is worth an account (``DROPPED_KEPT_MAX``).
         """
         inbox = self.inbox
         loop = asyncio.get_running_loop()
         give_up = loop.time() + _DISCARD_LIMIT_S
-        inbox.clear()
+        dropped = dropped_too(bytearray(), inbox.clear())
         quiet = 0
         while quiet < self._quiet_passes and not inbox.failed and loop.time() < give_up:
             pending = _os_holds_input(self._socket)
@@ -250,10 +251,11 @@ class _Connection:
             # runs, and empties the stream reader, before this coroutine continues.
             await asyncio.sleep(0)
             if pending or len(inbox):
-                inbox.clear()
+                dropped = dropped_too(dropped, inbox.clear())
                 quiet = 0
             else:
                 quiet += 1
+        return None if dropped is None else bytes(dropped)
 
     def _stop(self) -> None:
         self.inbox.fail(
@@ -468,9 +470,10 @@ class TcpTransport(StreamTransport):
     async def _read_exactly(self, count: int) -> bytes:
         return await self._current().inbox.read_exactly(count)
 
-    async def _discard_input(self) -> None:
-        if self._connection is not None:
-            await self._current().discard()
+    async def _discard_input(self) -> bytes | None:
+        if self._connection is None:
+            return b""
+        return await self._current().discard()
 
     def describe(self) -> dict[str, Any]:
         info: dict[str, Any] = {

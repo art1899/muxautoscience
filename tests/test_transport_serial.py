@@ -636,6 +636,22 @@ async def test_a_late_reply_that_the_reader_thread_has_not_fetched_yet_is_discar
         await transport.close()
 
 
+async def test_the_resynchronisation_says_what_it_threw_away(monkeypatch: pytest.MonkeyPatch) -> None:
+    port = AnsweringFakePort({"FAST?": "fast"})
+    in_place_of_pyserial(monkeypatch, port)
+    transport = SerialTransport(port="/dev/ttyUSB7")
+    await transport.open()
+    try:
+        with pytest.raises(CommandTimeoutError):
+            await transport.ask("SLOW?", timeout_s=0.05)
+        mark = transport.resync_mark()
+        port.arrives(b"slow\n")  # the answer to SLOW?, after all, and not fetched yet
+        assert await transport.ask("FAST?") == "fast"
+        assert transport.dropped_in_resync(mark) == b"slow\n"
+    finally:
+        await transport.close()
+
+
 @needs_pty
 async def test_a_late_reply_that_comes_while_the_next_command_waits_for_silence_is_thrown_away_too() -> None:
     async with Instrument(scripted({"FAST?": "fast"})) as instrument, connected(instrument) as transport:

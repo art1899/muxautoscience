@@ -572,8 +572,18 @@ the line never comes to rest):
 * **After a reply that never came** (its time ran out, or the request was
   interrupted), labmux waits until the line has been quiet for as long as
   that reply was given before it sends the next message, and drops what
-  arrives meanwhile. Once a line has come - most likely that very reply -
-  the line need only be quiet for `resync_settle_s`.
+  arrives meanwhile. Once a line of that reply's shape has come - it fits
+  the request's `expect:` or `parse:`, or an error rule; most likely it is
+  that very reply - the line need only be quiet for `resync_settle_s`. A
+  line of another shape (a message the instrument sent by itself) shortens
+  nothing: the reply may still come. The same holds for a line that the
+  transport dropped while it resynchronised in the meantime - as it does
+  before the first message of a stop, which does not wait for the late
+  reply: a whole line of the reply's shape dropped there counts as the
+  reply, so the error queue after an emergency stop is read without
+  waiting for it again. (A `query:` without `expect:` or `parse:` has no
+  shape: any line that arrives while labmux waits counts as its reply, but
+  nothing the transport dropped does.)
 * **A stop holds the line** from its first message to its last, its short
   waits included, so nothing else is sent between two stop messages. A
   property read of the same device that still waits for its answer after
@@ -583,7 +593,7 @@ the line never comes to rest):
   waited for, as long as the lab gives the stop. (If a read was interrupted,
   its answer may still be on its way, and the next request waits for it as
   described above; on an instrument with an error queue the stop may then
-  not be confirmed within its time.)
+  not be confirmed within its time, if that answer does not come soon.)
 
 What this cannot catch: an instrument that answers a `send:` later than the
 settle time, or sends an extra line after a query's answer much later than
@@ -592,10 +602,19 @@ instrument is that slow, and write `query:` with `expect:` wherever the
 manual says a command is acknowledged. Nor can any driver that pairs replies
 by order tell a line the instrument sends *by itself* from an answer when it
 arrives after a query was written and before that query's answer: that line
-is taken for the answer. An instrument that sends readings or messages of
-its own accord must be switched to polled (query/response) operation; a
-reply shape that repeats the request (NAMUR's channel number, checked with
-`verify:`) catches many such lines. On a protocol with `queries_end_with`
+is taken for the answer. After a reply that never came it is the same: a
+line the instrument sends by itself that has exactly that reply's shape is
+taken for the reply, whether labmux read it or the transport dropped it
+while resynchronising. If the real reply then arrives while a stop reads the
+error queue, it is read as the queue's answer, and the stop can be reported
+as confirmed on the strength of it. And while lines of other shapes keep
+arriving, the wait for the late reply starts over with each of them: a
+stop's messages still go out at once, but its queries and its confirmation
+are held up, and the stop may be reported as not confirmed. An instrument
+that sends readings or messages of its own accord must be switched to polled
+(query/response) operation; a reply shape that repeats the request (NAMUR's
+channel number, checked with `verify:`) catches many such lines. On a
+protocol with `queries_end_with`
 labmux does not read ahead of a query (some message-based instruments count
 a read with nothing to say as an error), so there a line that is still
 arriving when a query is written is cut by the transport, and its tail can

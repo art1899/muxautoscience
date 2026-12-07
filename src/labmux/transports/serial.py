@@ -74,7 +74,7 @@ from typing import Any, TypeVar
 
 from labmux.errors import CommandTimeoutError, CommunicationError, ConfigurationError
 from labmux.transports._stream import ONE_LOOP, Inbox, Settings
-from labmux.transports.base import StreamTransport
+from labmux.transports.base import StreamTransport, dropped_too
 
 __all__ = ["SerialTransport"]
 
@@ -499,26 +499,31 @@ class _Port:
             self._lost(exc)
             self.inbox.check()
 
-    async def discard(self) -> None:
-        """Drop every byte that has arrived so far, wherever it is by now (see the module docstring)."""
+    async def discard(self) -> bytes | None:
+        """Drop every byte that has arrived so far, wherever it is by now (see the module docstring).
+
+        Returns them, or ``None`` when more was dropped than is worth an account
+        (``DROPPED_KEPT_MAX``).
+        """
         inbox = self.inbox
         give_up = self._loop.time() + _DISCARD_LIMIT_S
         await self._hear_the_reader_out()
-        inbox.clear()
+        dropped = dropped_too(bytearray(), inbox.clear())
         while not inbox.failed and self._reader.is_alive():
             remaining = give_up - self._loop.time()
             if remaining <= 0:
-                return
+                break
             answer: asyncio.Future[bool] = self._loop.create_future()
             self._syncs.append(answer)
             self._wake_reader()
             done, _ = await asyncio.wait({answer}, timeout=remaining)
             if not done:
-                return
+                break
             found = len(inbox) > 0
-            inbox.clear()
+            dropped = dropped_too(dropped, inbox.clear())
             if answer.result() and not found:
-                return
+                break
+        return None if dropped is None else bytes(dropped)
 
     def _lost(self, exc: BaseException) -> None:
         self.inbox.fail(
@@ -999,9 +1004,10 @@ class SerialTransport(StreamTransport):
     async def _read_exactly(self, count: int) -> bytes:
         return await self._current().inbox.read_exactly(count)
 
-    async def _discard_input(self) -> None:
-        if self._port is not None:
-            await self._current().discard()
+    async def _discard_input(self) -> bytes | None:
+        if self._port is None:
+            return b""
+        return await self._current().discard()
 
     def describe(self) -> dict[str, Any]:
         info: dict[str, Any] = {
