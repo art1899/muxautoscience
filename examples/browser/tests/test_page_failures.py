@@ -37,7 +37,9 @@ def test_use_resolves_null(open_page: Any) -> None:
     run = open_page("null")
     run.sign_in()
     expect(run.page.locator("#chat")).to_contain_text("Claude is not available in this view of the page")
-    expect(run.page.locator("#chat")).to_contain_text("Open this page from its link on claude.ai")
+    expect(run.page.locator("#chat")).to_contain_text(
+        "click the duplicate button on the top left drop down menu"
+    )
     estop_still_works(run.page)
 
 

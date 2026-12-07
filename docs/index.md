@@ -11,8 +11,8 @@ you want to do. Version 0.1.0, alpha: no driver has been run against its instrum
   console and an MCP client, then your first real instrument.
 * [demo-runbook.md](demo-runbook.md): a demonstration on the simulated bench, step by step -
   describe a manual workflow in the console's chat, approve the plan, save the automation, change it.
-* [browser-demo.md](browser-demo.md): the same demonstration in a web page, nothing to install - on
-  claude.ai with your own Claude account, or as a website with your own API key; what is sent where,
+* [browser-demo.md](browser-demo.md): the same demonstration in a web page on claude.ai, nothing to
+  install - the chat with Claude in a copy of your own, on your own Claude account; what is sent where,
   and how the page is built, tested and published.
 * [faq.md](faq.md): API keys, models, Windows, and what happens when the model is wrong.
 * [examples/](../examples/README.md): the example configurations, a Python script and a plugin

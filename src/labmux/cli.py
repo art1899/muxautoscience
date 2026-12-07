@@ -1988,10 +1988,13 @@ def _console_request(
 ) -> dict[str, Any]:
     """POST ``body`` as JSON to the running console as a program (bearer token), or GET without one.
 
-    Never through a proxy.
+    Never through a proxy, and in one piece, so that a refusal the console gives from the request's
+    head alone reaches the operator on Windows too (:mod:`labmux._local_http`).
     """
     import urllib.error
     import urllib.request
+
+    from labmux._local_http import local_opener
 
     headers = {"Authorization": f"Bearer {token}", "X-Labmux-Operator": operator}
     if body is not None:
@@ -2002,9 +2005,8 @@ def _console_request(
         method="GET" if body is None else "POST",
         headers=headers,
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=_HTTP_TIMEOUT_S) as response:
+        with local_opener().open(request, timeout=_HTTP_TIMEOUT_S) as response:
             data = json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
         try:

@@ -795,9 +795,12 @@ async def test_keypad_stop_mid_stroke_is_an_error_not_a_success() -> None:
         return original_receive(data)
 
     emulator.receive = press_stop  # type: ignore[method-assign]
+    # 50 mL at 1 mL/min: 50 min of pump time, 3 s at time_scale 1000, so the stroke is still under way at the
+    # driver's first poll however late that comes (a timer on Windows ends up to 16 ms late); the key
+    # then ends it at once.
     # A stop ends the stroke without a result, and the stroke did not fail either (labmux.errors).
     with pytest.raises(CommandStoppedError, match="paused"):
-        await device.invoke("withdraw", {"volume_ml": 5.0, "flow_rate_ml_min": 20.0})
+        await device.invoke("withdraw", {"volume_ml": 50.0, "flow_rate_ml_min": 1.0})
     assert await device.read("syringe_contents_ml") is None
 
 
@@ -976,31 +979,36 @@ async def scripted_line(
 
 
 async def test_stop_attempts_share_the_time_the_lab_gives_a_stop() -> None:
-    """Three silent STPs of 0.15 s each would outlast a stop of 0.3 s: the second waits only for
-    what is left, and stop() reports its own failure instead of being cancelled by the lab."""
-    device, script = await scripted_line([(b"0STP\r", b"")] * 3, 0.02, reply_timeout_s=0.15)
-    device.stop_timeout_s = 0.3
+    """Three silent STPs of 2 s each would outlast a stop of 3 s: the second waits only for what
+    is left, and stop() reports its own failure instead of being cancelled by the lab.
+
+    The stop keeps a tenth of the lab's time in hand (0.3 s here), which has to be large against
+    how late a busy computer wakes the event loop: the times are seconds, not tenths of one.
+    """
+    device, script = await scripted_line([(b"0STP\r", b"")] * 3, 0.1, reply_timeout_s=2.0)
+    device.stop_timeout_s = 3.0
     started = time.monotonic()
-    # The second STP waits about 0.27 - 0.15 - 0.02 s, not its 0.15 s.
+    # The second STP waits about 2.7 - 2.0 - 0.1 = 0.6 s, not its 2 s; less if the first came back late.
     with pytest.raises(
-        CommandTimeoutError, match=r"within 0\.(0[5-9]|1[0-2])\d* s.*STP was sent 2 time\(s\)"
+        CommandTimeoutError, match=r"within 0\.[1-6]\d* s.*STP was sent 2 time\(s\)"
     ) as caught:
         await device.stop()
-    assert time.monotonic() - started < 0.3
+    assert time.monotonic() - started < device.stop_timeout_s
     assert "does not allow another attempt" in caught.value.message
     assert script.unexpected == [] and len(script.exchanges) == 1  # the third STP was not sent
 
 
 async def test_stop_budget_counts_the_wait_for_silence_before_a_repeated_stp() -> None:
     """After an unanswered STP the transport waits resync_settle_s before it writes again; with
-    0.27 s of the stop's time, 0.15 s spent and 0.2 s of waiting for silence to come, no second STP
+    0.9 s of the stop's time, 0.15 s spent and 1.5 s of waiting for silence to come, no second STP
     fits, so stop() says so at once rather than run past the lab's limit."""
-    device, script = await scripted_line([(b"0STP\r", b"")] * 3, 0.2, reply_timeout_s=0.15)
-    device.stop_timeout_s = 0.3
+    device, script = await scripted_line([(b"0STP\r", b"")] * 3, 1.5, reply_timeout_s=0.15)
+    device.stop_timeout_s = 1.0
     started = time.monotonic()
     with pytest.raises(CommandTimeoutError, match=r"STP was sent 1 time\(s\)"):
         await device.stop()
-    assert time.monotonic() - started < 0.25
+    # A second STP would have come only after the 1.5 s of silence, past the lab's limit.
+    assert time.monotonic() - started < device.stop_timeout_s
     assert script.unexpected == [] and len(script.exchanges) == 2  # only the first STP was sent
 
 
@@ -1819,7 +1827,8 @@ async def test_two_pumps_on_one_line() -> None:
     assert withdrawn == {"syringe_contents_ml": 3.0, "delivered_ml": 3.0}
     assert (first.infused_ml, second.withdrawn_ml) == (2.0, 3.0)
     # Pump 0 answers something late (F27: 00S), while pump 1 is in the middle of a stroke.
-    stroke = asyncio.ensure_future(pump_1.invoke("withdraw", {"volume_ml": 50.0, "flow_rate_ml_min": 20.0}))
+    # 50 mL at 5 mL/min: 0.6 s at time_scale 1000, still under way when the late answer comes.
+    stroke = asyncio.ensure_future(pump_1.invoke("withdraw", {"volume_ml": 50.0, "flow_rate_ml_min": 5.0}))
     while second.state != "W" and not stroke.done():
         await asyncio.sleep(0.001)
     line.late = b"\x0200S\x03\x0200S\x03"
@@ -1881,7 +1890,8 @@ async def test_fault_that_is_not_the_pumps_still_stops_the_plunger(monkeypatch: 
 
 async def at_rest(emulator: Ne1000Emulator) -> None:
     """Wait, in scaled time, until the emulated pump has finished what it is doing."""
-    for _ in range(400):
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
         emulator.receive(b"0\r")
         if emulator.state == "S":
             return
@@ -2104,7 +2114,8 @@ async def test_nothing_is_declared_if_the_counters_cannot_be_read(
 async def test_remainder_of_a_stopped_stroke_resumed_at_the_keypad_is_noticed() -> None:
     """A stopped stroke leaves the program paused, and Start/Stop at the pump resumes it (sec. 6.9)."""
     device, emulator = await connected(initial_contents_ml=0.0)
-    task = asyncio.ensure_future(device.invoke("withdraw", {"volume_ml": 50.0, "flow_rate_ml_min": 20.0}))
+    # 50 mL at 5 mL/min: 0.6 s at time_scale 1000, still under way when the cancellation comes.
+    task = asyncio.ensure_future(device.invoke("withdraw", {"volume_ml": 50.0, "flow_rate_ml_min": 5.0}))
     while emulator.state != "W" and not task.done():
         await asyncio.sleep(0.002)
     task.cancel()

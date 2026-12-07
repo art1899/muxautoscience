@@ -65,7 +65,7 @@ class ReverseProxy:
         assert self._server is not None
         self._server.close()
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(self._server.wait_closed(), 2.0)
+            await asyncio.wait_for(self._server.wait_closed(), 10.0)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         upstream_writer: asyncio.StreamWriter | None = None
@@ -82,8 +82,15 @@ class ReverseProxy:
             self.seen_hosts.append(host)
             out = [request_line, f"Host: {host}", *kept, *(f"{k}: {v}" for k, v in self.extra.items())]
             out.append("Connection: close")
+            # The body goes with the head, in one write: the console answers a refusal from the head
+            # alone and closes; a body arriving after that makes the close a reset, which on Windows
+            # throws away the answer (see labmux._local_http).
+            length = sum(
+                int(line.split(":", 1)[1]) for line in lines if line.lower().startswith("content-length:")
+            )
+            body = await reader.readexactly(length)
             upstream_reader, upstream_writer = await asyncio.open_connection("127.0.0.1", self.upstream_port)
-            upstream_writer.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1"))
+            upstream_writer.write(("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + body)
             await upstream_writer.drain()
 
             async def pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:

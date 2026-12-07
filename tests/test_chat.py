@@ -1472,8 +1472,10 @@ def test_the_approval_frame_keeps_its_bar_on_a_narrow_terminal() -> None:
 async def test_a_line_typed_before_the_request_could_be_read_does_not_answer_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The model asks "shall I?" and requests at once; the "yes" on its way is not an approval.
-    monkeypatch.setattr(chat_module, "APPROVAL_MIN_READ_S", 0.15)
+    # The model asks "shall I?" and requests at once; the "yes" on its way is not an approval.  A
+    # whole second to read the request (the real value), so that the first "yes" comes within it
+    # on a busy computer too.
+    monkeypatch.setattr(chat_module, "APPROVAL_MIN_READ_S", 1.0)
     lab = sim_lab()
     backends = Backends([MIX, outcome_of(0)])
     async with chat(lab, backends) as (keyboard, term, _e, _c, task):
@@ -1484,7 +1486,7 @@ async def test_a_line_typed_before_the_request_could_be_read_does_not_answer_it(
         await term.wait_for("approve? ", 2)
         assert "approved by" not in term.text and lab.status()["pending_approvals"]
         assert lab.device("hs_1").state.value == "idle"
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(1.1)
         keyboard.type("yes")
         await term.wait_for("approved by kim")
         await term.idle()
@@ -1534,8 +1536,9 @@ async def test_a_lab_event_below_an_open_question_shows_the_question_mark_again(
         ana = CallContext(actor="ana", source="console", operator=True)
         await lab.emergency_stop("smoke in the hood", ctx=ana)
         await term.wait_for("EMERGENCY STOP ENGAGED by ana")
-        await asyncio.sleep(0.02)
-        assert term.text.endswith("? ")  # the question still waits, and says so below the news
+        async with asyncio.timeout(TIMEOUT_S):  # the question still waits, and says so below the news
+            while not term.text.endswith("? "):
+                await asyncio.sleep(0.005)
         keyboard.type("")
         assert await finish(task) == 0
     assert engaged(lab)

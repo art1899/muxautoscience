@@ -17,6 +17,7 @@ import asyncio
 import importlib.util
 import re
 import sys
+import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any, ClassVar
@@ -100,12 +101,11 @@ async def volumes(device: PlrLiquidHandler, slot: str, wells: list[str]) -> list
     return [row["volume_ul"] for row in rows]
 
 
-async def until(condition: Any) -> None:
-    for _ in range(400):
-        if condition():
-            return
+async def until(condition: Any, limit_s: float = 10.0) -> None:
+    deadline = time.monotonic() + limit_s
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached"
         await asyncio.sleep(0.002)
-    raise AssertionError("condition not reached")
 
 
 @pytest.fixture
@@ -770,10 +770,11 @@ async def test_the_robots_own_advice_survives_an_unknown_outcome_under_a_lab() -
 
 
 async def test_an_emergency_stop_during_a_stroke_that_does_not_end_calls_nothing_safe() -> None:
-    device = await ready(stroke_wait_s=0.05)
+    # stop() gives up on the stroke after stroke_wait_s, long before the lab gives up on stop().
+    device = await ready(stroke_wait_s=0.2)
     await device.disconnect()
     ctx = CallContext(actor="pat", source="test", approver=Approver(True))
-    lab = Lab("test lab", policy=SafetyPolicy(stop_timeout_s=0.15))
+    lab = Lab("test lab", policy=SafetyPolicy(stop_timeout_s=3.0))
     lab.add_device(device)
     async with lab:
         await lab.execute("lh_1", "load_labware", {"slot": "tips/1", "labware_type": TIPS}, ctx=ctx)

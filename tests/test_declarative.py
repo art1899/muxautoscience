@@ -328,11 +328,9 @@ async def test_scpi_supply_through_a_lab(ctx: CallContext, approver: Approver) -
 
         before = len(supply.lines)
         await lab.emergency_stop("test")
-        for _ in range(50):
-            if "OUTP OFF" in supply.lines[before:]:
-                break
-            await asyncio.sleep(0.01)
-        assert "OUTP OFF" in supply.lines[before:]
+        async with asyncio.timeout(10):
+            while "OUTP OFF" not in supply.lines[before:]:
+                await asyncio.sleep(0.01)
         assert not supply.on
     assert all(r.risk in ("moderate", "low") for r in (i for req in approver.requests for i in req.items))
 
@@ -372,13 +370,10 @@ async def test_namur_cancelled_timed_stir_runs_the_stop_steps() -> None:
     vars(dev)["_sleep"] = slow_sleep
     await dev.connect()
     task = asyncio.create_task(dev.invoke("start_stirring", {"speed_rpm": 500, "duration_s": 600}))
-    for _ in range(100):
-        if "IN_SP_4" in emulator.received:
-            break
-        await asyncio.sleep(0.005)
-    await asyncio.sleep(0.01)
     # The wait releases the transport: a reading goes through while it stirs.
-    assert "START_4" in emulator.received
+    async with asyncio.timeout(10):
+        while not {"IN_SP_4", "START_4"} <= set(emulator.received):
+            await asyncio.sleep(0.005)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

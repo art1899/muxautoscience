@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from conftest import Approver, make_lab
-from labmux import CallContext, JobState, Lab, SafetyPolicy
+from labmux import CallContext, JobState, Lab, Risk, SafetyPolicy, command
 from labmux.errors import (
     CommunicationError,
     ConfigurationError,
@@ -27,6 +27,34 @@ from labmux.errors import (
 )
 from labmux.model import DeviceState
 from toys import ToyHeaterShaker, ToyScale
+
+
+async def until(condition: Any, timeout_s: float = 10.0) -> None:
+    """Wait until ``condition()`` is true: for the thing itself, not for a time a slow machine overruns."""
+    async with asyncio.timeout(timeout_s):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+class ParkingShaker(ToyHeaterShaker):
+    """A heater-shaker with a step that cannot be interrupted and lasts until the test lets it end.
+
+    (Its ``home`` cannot be interrupted either, but it has a hard time limit of 0.2 s: on a slow
+    machine the test could not count on catching it under way, nor on it ending in time.)
+    """
+
+    driver = "test.parking_shaker"
+
+    def setup(self) -> None:
+        super().setup()
+        self.parked = asyncio.Event()
+
+    @command(risk=Risk.MODERATE)
+    async def park(self) -> None:
+        """Park the plate clamp (cannot be interrupted)."""
+        self.calls.append(("park", {}))
+        await self.parked.wait()
+
 
 pytestmark = pytest.mark.anyio
 
@@ -130,7 +158,7 @@ async def test_console_approval_out_of_band(lab: Lab, hs: ToyHeaterShaker) -> No
     assert pending.job_id == job.id
     assert lab.status()["pending_approvals"][0]["approval_id"] == pending.id
     lab.approvals.resolve(pending.id, approved=True, approver="sam")
-    assert await job.wait(1)
+    assert await job.wait(10)
     assert job.state is JobState.SUCCEEDED
     assert hs.speed == 300
     detach()
@@ -313,10 +341,9 @@ async def test_one_action_at_a_time_per_device(ctx: CallContext) -> None:
     lab = make_lab(SafetyPolicy(busy_wait_s=0.05, confirm_at=None))
     async with lab:
         hs = lab.device("hs_1")
-        hs.options.step_s = 0.1  # type: ignore[attr-defined]
+        hs.options.step_s = 1.0  # type: ignore[attr-defined]  # busy whenever the test looks, however slow the machine
         first = await lab.submit("hs_1", "run_program", {"steps": 3})
-        await asyncio.sleep(0.02)
-        assert hs.state is DeviceState.BUSY
+        await until(lambda: hs.state is DeviceState.BUSY)
         assert lab.describe()["devices"][0]["busy_with"] == first.id
         second = await lab.execute("hs_1", "set_target_temperature", {"temperature_c": 30})
         assert second.state is JobState.FAILED
@@ -331,7 +358,8 @@ async def test_one_action_at_a_time_per_device(ctx: CallContext) -> None:
         assert (await lab.execute("hs_1", "describe_program")).state is JobState.SUCCEEDED
         # another device is unaffected
         assert (await lab.execute("scale_1", "tare")).state is JobState.SUCCEEDED
-        await first.wait(2)
+        hs.options.step_s = 0.01  # type: ignore[attr-defined]  # the rest of the program, quickly
+        await first.wait(10)
         assert first.state is JobState.SUCCEEDED
         assert hs.state is DeviceState.IDLE
 
@@ -339,12 +367,16 @@ async def test_one_action_at_a_time_per_device(ctx: CallContext) -> None:
 async def test_long_running_job_reports_progress_and_can_be_followed() -> None:
     lab = make_lab(SafetyPolicy(confirm_at=None))
     async with lab:
-        lab.device("hs_1").options.step_s = 0.03  # type: ignore[attr-defined]
+        # Four seconds of program: it is under way when the call's wait (0.04 s) ends, however
+        # slow the machine.
+        lab.device("hs_1").options.step_s = 1.0  # type: ignore[attr-defined]
         job = await lab.execute("hs_1", "run_program", {"steps": 4}, wait_s=0.04)
         assert job.state is JobState.RUNNING
+        await until(lambda: job.progress is not None)
         assert job.progress is not None and 0 < job.progress < 1
         assert "step" in job.message
-        assert await job.wait(2)
+        lab.device("hs_1").options.step_s = 0.01  # type: ignore[attr-defined]  # the rest, quickly
+        assert await job.wait(10)
         assert job.result == {"steps_done": 4}
 
 
@@ -354,7 +386,7 @@ async def test_cancel_stops_a_cancellable_job() -> None:
         hs = lab.device("hs_1")
         hs.options.step_s = 0.2  # type: ignore[attr-defined]
         job = await lab.submit("hs_1", "run_program", {"steps": 50})
-        await asyncio.sleep(0.05)
+        await until(lambda: hs.speed == 500)  # type: ignore[attr-defined]  # it runs
         cancelled = await lab.cancel(job.id, ctx=CallContext(actor="pat", operator=True))
         assert cancelled.state is JobState.CANCELLED
         # Interrupting a command that acts on hardware ends with the driver's
@@ -372,15 +404,18 @@ async def test_cancel_stops_a_cancellable_job() -> None:
 
 
 async def test_a_non_cancellable_running_job_refuses_cancel() -> None:
-    lab = make_lab(SafetyPolicy(confirm_at=None))
+    lab = Lab("test lab", policy=SafetyPolicy(confirm_at=None))
+    hs = ParkingShaker("hs_1")
+    lab.add_device(hs)
     async with lab:
-        hs = lab.device("hs_1")
-        hs.home_delay = 0.1  # type: ignore[attr-defined]
-        job = await lab.submit("hs_1", "home")
-        await asyncio.sleep(0.02)
+        job = await lab.submit("hs_1", "park")
+        async with asyncio.timeout(10):
+            while job.state is not JobState.RUNNING:
+                await asyncio.sleep(0.005)
         with pytest.raises(NotCancellableError):
             await lab.cancel(job.id)
-        await job.wait(1)
+        hs.parked.set()
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED
 
 
@@ -494,13 +529,13 @@ async def test_emergency_stop_latches_cancels_and_stops_everything(tmp_path: obj
         hs = lab.device("hs_1")
         hs.options.step_s = 0.5  # type: ignore[attr-defined]
         job = await lab.submit("hs_1", "run_program", {"steps": 10})
-        await asyncio.sleep(0.02)
+        await until(lambda: hs.speed == 500)  # type: ignore[attr-defined]  # it runs
         summary = await lab.emergency_stop("smoke from the shaker", ctx=CallContext(actor="claude"))
         assert summary["emergency_stop"]["engaged"] is True
         assert summary["cancelled_jobs"] == [job.id]
         assert summary["devices"] == {"hs_1": {"outcome": "stopped"}, "scale_1": {"outcome": "stopped"}}
         assert "message" in summary and "warning" not in summary
-        await job.wait(1)
+        await job.wait(10)
         assert job.state is JobState.CANCELLED
         assert job.error is not None and job.error["message"] == "emergency stop"
         # Stopped at once by the emergency stop, and once more by the
@@ -549,7 +584,7 @@ async def test_emergency_stop_engaged_while_awaiting_approval_blocks_the_command
     lab.approvals.attach_channel("console")
     job = await lab.execute("hs_1", "start_mixing", {"speed_rpm": 300}, wait_s=0.02)
     await lab.emergency_stop("stop")
-    await job.wait(1)
+    await job.wait(10)
     assert job.state is JobState.CANCELLED
     assert hs.calls == []
 

@@ -54,6 +54,15 @@ from labmux.transports.http import EmulatedHttpTransport, HttpRequest, HttpRespo
 pytestmark = pytest.mark.anyio
 
 SCALE = 1000.0
+#: The time limit of a transport on which a test loses a request (the emulator hangs or drops
+#: the reply): the lost one ends with it, while every other request has to be answered within it.
+#: Long against how late a busy computer runs the emulator, short enough to be waited out a few
+#: times in a test.
+LOST_S = 0.5
+#: How long a stop waits for the robot to confirm a stopped run, in the robot's time: the longest
+#: the driver allows.  At SCALE that is 0.12 s of real time for the emulator's stop of 2 s (2 ms);
+#: the driver's default of 8 s (8 ms) would leave a busy computer no room.
+STOP_WAIT = {"stop_wait_s": 120.0}
 DOCS = Path(__file__).resolve().parents[1] / "docs" / "drivers" / "opentrons.md"
 
 
@@ -99,6 +108,7 @@ def robot(
     emulator: OpentronsEmulator, folder: Path | None = None, *, timeout_s: float = 2.0, **options: Any
 ) -> OpentronsRobot:
     opts: dict[str, Any] = {
+        **STOP_WAIT,
         "time_scale": SCALE,
         "programs": ["demo.py", "fails.py", "door.py", "slow.py", "broken.py"],
     }
@@ -126,7 +136,7 @@ def requests_of(device: Any) -> list[HttpRequest]:
     return transport.requests
 
 
-async def until(predicate: Any, limit_s: float = 2.0) -> None:
+async def until(predicate: Any, limit_s: float = 10.0) -> None:
     deadline = time.monotonic() + limit_s
     while not predicate():
         assert time.monotonic() < deadline, "condition not reached"
@@ -143,9 +153,22 @@ def clean(text: str) -> bool:
 @pytest.mark.parametrize("model", ["Flex", "OT-2"])
 async def test_robot_conforms(protocols: Path, model: str) -> None:
     assert OpentronsRobot.maturity is Maturity.EXPERIMENTAL
+    # The kit stops the robot right after it has cut home_gantry short a few milliseconds in.  A
+    # homing move cannot be halted, and stop() rightly refuses to call a robot safe while one is
+    # under way (test_homing_cannot_be_stopped_and_stop_says_so); whether that cut came before or
+    # after the homing command went out depends on how fast the computer is.  So the emulated robot
+    # homes in no time here: the kit checks the driver's conventions, not the homing.
+    emulator = OpentronsEmulator(model, time_scale=SCALE)
+    emulator.home_s = 0.0
+    options = {
+        "robot_model": model,
+        "programs": ["demo.py"],
+        "protocols_dir": str(protocols),
+        "time_scale": SCALE,  # as the kit runs a driver it builds itself
+    }
+    device = OpentronsRobot("ot", transport=EmulatedHttpTransport(emulator), options=options)
     report = await check_driver(
-        OpentronsRobot,
-        options={"robot_model": model, "programs": ["demo.py"], "protocols_dir": str(protocols)},
+        device,
         exercise={
             "upload_protocol": {"file_name": "demo.py"},
             "set_lights": {"is_on": True},
@@ -369,7 +392,7 @@ async def test_a_command_still_running_after_the_wait_is_polled_never_posted_aga
 async def test_a_lost_reply_has_an_unknown_outcome_and_is_not_resent() -> None:
     emulator = OpentronsEmulator(time_scale=SCALE)
     emulator.lose_reply.add(("POST", "/commands"))
-    transport = EmulatedHttpTransport(emulator, timeout_s=0.2)
+    transport = EmulatedHttpTransport(emulator, timeout_s=LOST_S)
     module = OpentronsTemperatureModule("tm", transport=transport, options={"time_scale": SCALE})
     await module.connect()
     with pytest.raises(OutcomeUnknownError, match="outcome is unknown") as caught:
@@ -469,7 +492,9 @@ async def test_module_commands_are_refused_while_a_run_is_active(protocols: Path
     emulator = OpentronsEmulator(time_scale=SCALE)
     emulator.add_protocol("slow.py", (protocols / "slow.py").read_bytes())
     transport = EmulatedHttpTransport(emulator)
-    ot = OpentronsRobot("ot", transport=transport, options={"time_scale": SCALE, "programs": ["slow.py"]})
+    ot = OpentronsRobot(
+        "ot", transport=transport, options={**STOP_WAIT, "time_scale": SCALE, "programs": ["slow.py"]}
+    )
     hs = OpentronsHeaterShaker("hs", transport=transport, options={"time_scale": SCALE})
     await ot.connect()
     await hs.connect()
@@ -843,6 +868,7 @@ def docs_config(protocols: Path) -> dict[str, Any]:
     blocks = re.findall(r"```yaml\n(.*?)```", DOCS.read_text(), re.S)
     config = yaml.safe_load(blocks[0])
     config["devices"]["ot_flex"]["options"]["protocols_dir"] = str(protocols)
+    config["devices"]["ot_flex"]["options"].update(STOP_WAIT)
     # The lab-wide simulation speed reaches the drivers' own time_scale option.
     config["simulation"] = {"time_scale": SCALE}
     return dict(config)
@@ -913,7 +939,7 @@ async def test_a_trailing_newline_never_passes_for_a_name_or_an_id(protocols: Pa
 async def test_a_lost_progress_read_does_not_end_the_run(protocols: Path) -> None:
     emulator = OpentronsEmulator(time_scale=SCALE)
     emulator.add_protocol("demo.py", protocol({"steps": 30}))
-    device = robot(emulator, timeout_s=0.01)
+    device = robot(emulator, timeout_s=LOST_S)
     await device.connect()
     task = asyncio.ensure_future(device.invoke("start_program", {"program_name": "demo.py"}))
     await until(
@@ -926,11 +952,11 @@ async def test_a_lost_progress_read_does_not_end_the_run(protocols: Path) -> Non
 
 
 async def test_a_run_lost_from_sight_is_not_left_running_unannounced(protocols: Path) -> None:
-    # Short time-outs need short replies: a long run made of few, slow steps.
+    # A long run made of few, slow steps, so that it is still running when the replies are lost.
     emulator = OpentronsEmulator(time_scale=SCALE)
     emulator.step_s = 10_000.0
     emulator.add_protocol("slow.py", protocol({"steps": 20}))
-    device = robot(emulator, timeout_s=0.02)
+    device = robot(emulator, timeout_s=LOST_S)
     await device.connect()
     task = asyncio.ensure_future(device.invoke("start_program", {"program_name": "slow.py"}))
     await until(
@@ -956,8 +982,10 @@ async def test_an_unanswered_play_is_followed_by_a_stop(protocols: Path) -> None
             await asyncio.Event().wait()  # carried out, reply lost
         return response
 
-    transport = EmulatedHttpTransport(handler, timeout_s=0.02)
-    device = OpentronsRobot("ot", transport=transport, options={"time_scale": SCALE, "programs": ["slow.py"]})
+    transport = EmulatedHttpTransport(handler, timeout_s=LOST_S)
+    device = OpentronsRobot(
+        "ot", transport=transport, options={**STOP_WAIT, "time_scale": SCALE, "programs": ["slow.py"]}
+    )
     await device.connect()
     with pytest.raises(OutcomeUnknownError, match="outcome is unknown") as caught:
         await device.invoke("start_program", {"program_name": "slow.py"})
@@ -968,7 +996,7 @@ async def test_an_unanswered_play_is_followed_by_a_stop(protocols: Path) -> None
 
 
 async def test_a_command_lost_while_polled_has_an_unknown_outcome(protocols: Path) -> None:
-    device, emulator = await connected_robot(protocols, timeout_s=0.02)
+    device, emulator = await connected_robot(protocols, timeout_s=LOST_S)
     emulator.home_s = 100_000.0
     task = asyncio.ensure_future(device.invoke("home_gantry"))
     await until(lambda: bool(emulator.commands))
@@ -1121,7 +1149,9 @@ async def test_a_stop_while_a_run_is_being_prepared_keeps_it_from_starting(proto
         return response
 
     device = OpentronsRobot(
-        "ot", transport=EmulatedHttpTransport(handler), options={"time_scale": SCALE, "programs": ["demo.py"]}
+        "ot",
+        transport=EmulatedHttpTransport(handler),
+        options={**STOP_WAIT, "time_scale": SCALE, "programs": ["demo.py"]},
     )
     await device.connect()
     with pytest.raises(CommandStoppedError, match="was not started"):

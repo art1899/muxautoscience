@@ -97,6 +97,14 @@ def sent_after(emu: MtSicsEmulator, count: int) -> list[bytes]:
     return emu.received[count:]
 
 
+async def until_sent(sent: list[bytes], request: bytes, *, after: int = 0) -> None:
+    """Wait until ``request`` has gone out (``sent``: what the far end received, in order) after the
+    first ``after`` of them."""
+    async with asyncio.timeout(10):
+        while request not in sent[after:]:
+            await asyncio.sleep(0.002)
+
+
 # -- the exact bytes ---------------------------------------------------------
 
 
@@ -444,9 +452,10 @@ async def test_cancelling_a_stable_read_leaves_the_line_usable() -> None:
     emu = emulator()
     device = balance(emu, settle_timeout_s=2.0)
     await device.connect()
-    emu.place(50.0, settle_s=0.15)
+    emu.place(50.0, settle_s=1.0)  # still settling when the read is cancelled, on a busy computer too
+    count = len(emu.received)
     task = asyncio.ensure_future(device.invoke("read_weight", {"timeout_s": 5}))
-    await asyncio.sleep(0.03)
+    await until_sent(emu.received, S, after=count)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -457,15 +466,16 @@ async def test_cancelling_a_stable_read_leaves_the_line_usable() -> None:
 
 async def test_a_reply_that_never_comes_delays_the_next_command_only_boundedly() -> None:
     emu = emulator()
-    device = balance(emu, settle_timeout_s=0.3)
+    device = balance(emu, settle_timeout_s=1.0)
     await device.connect()
     emu.fail_next("S", None)
+    started = time.monotonic()
     with pytest.raises(CommandTimeoutError):
         await device.invoke("read_weight", {"timeout_s": 0.05})
-    started = time.monotonic()
     emu.place(3.0)
     assert await device.read("weight_g") == 3.0
-    assert time.monotonic() - started < 0.6
+    # Delayed by the settle limit after 'S' went out (less at most a timer tick), and then no longer.
+    assert 0.9 <= time.monotonic() - started < device.options.settle_timeout_s + 2.0
     await device.disconnect()
 
 
@@ -713,9 +723,10 @@ async def test_cancelling_a_job_through_the_lab() -> None:
     lab = make_lab()
     lab.add_device(balance(emu, settle_timeout_s=2.0))
     async with lab:
-        emu.place(10.0, settle_s=0.15)
+        emu.place(10.0, settle_s=1.0)  # still settling when the job is cancelled
+        count = len(emu.received)
         job = await lab.submit("balance_1", "read_weight", {"timeout_s": 10})
-        await asyncio.sleep(0.03)
+        await until_sent(emu.received, S, after=count)
         await lab.cancel(job.id)
         await job.wait(2)
         assert job.state is JobState.CANCELLED
@@ -1192,16 +1203,18 @@ async def test_a_late_stable_weight_is_dropped_and_the_next_reading_is_the_new_o
 async def test_an_abandoned_stable_read_holds_the_line_for_the_settle_limit_not_for_its_own_timeout() -> None:
     """The balance answers S within its own stability limit, however patient the caller was."""
     line = wxs205({b"S": [NEVER]})
-    device = on(line, settle_timeout_s=0.2)
+    device = on(line, settle_timeout_s=1.0)
     await device.connect()
-    task = asyncio.ensure_future(device.invoke("read_weight", {"timeout_s": 5}))
-    await asyncio.sleep(0.03)
+    started = time.monotonic()
+    task = asyncio.ensure_future(device.invoke("read_weight", {"timeout_s": 30}))
+    await until_sent(line.sent, S)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    started = time.monotonic()
     assert await device.read("weight_g") == 100.0
-    assert 0.1 < time.monotonic() - started < 1.0  # was 5 s: the read's own timeout_s
+    # Held for the settle limit after 'S' went out (less at most a timer tick) - not less, and not
+    # for the read's own 30 s.
+    assert 0.9 <= time.monotonic() - started < device.options.settle_timeout_s + 2.0
     await device.disconnect()
 
 
@@ -1244,15 +1257,17 @@ async def test_should_a_balance_answer_a_stable_read_with_a_dynamic_value_it_is_
     """No source has 'S' answered with 'S D'.  If a balance does it: an error, a bounded wait for the
     reply proper that never comes, and the line works again - never a dynamic value passed as stable."""
     emu = emulator()
-    device = balance(emu, settle_timeout_s=0.15)
+    device = balance(emu, settle_timeout_s=1.0)
     await device.connect()
     emu.fail_next("S", S_D_129_07_G)
+    started = time.monotonic()
     with pytest.raises(CommunicationError, match="belongs to another command"):
         await device.invoke("read_weight", {})
-    started = time.monotonic()
     emu.place(3.0, settle_s=0.0)
     assert await device.read("weight_g") == 3.0
-    assert 0.05 < time.monotonic() - started < 0.6
+    # The line was held for the settle limit after 'S' went out (less at most a timer tick), and
+    # then for no longer.
+    assert 0.9 <= time.monotonic() - started < device.options.settle_timeout_s + 2.0
     await device.disconnect()
 
 
@@ -1382,11 +1397,12 @@ async def test_an_unsolicited_line_during_tare_leaves_the_outcome_unknown() -> N
 
 
 async def test_cancelling_a_tare_sends_nothing_more_and_leaves_the_line_usable() -> None:
-    line = wxs205({b"T": [[(0.1, b"T S      55.00 g\r\n")]], b"TA": [now(b"TA A      55.00 g\r\n")]})
+    # The tare's reply comes a second after it went out: the tare is cancelled while it waits.
+    line = wxs205({b"T": [[(1.0, b"T S      55.00 g\r\n")]], b"TA": [now(b"TA A      55.00 g\r\n")]})
     device = on(line, settle_timeout_s=2.0)
     await device.connect()
     task = asyncio.ensure_future(device.invoke("tare"))
-    await asyncio.sleep(0.03)
+    await until_sent(line.sent, T)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1508,16 +1524,17 @@ async def test_delta_range_balance_outside_its_fine_range() -> None:
 async def test_emulated_reset_cancels_a_tare_that_is_still_waiting() -> None:
     """'@' "cancels commands running on that interface" [F12]: a T that was waiting must not tare later."""
     emu = emulator()
-    emu.place(30.0, settle_s=0.05)
+    # Half a second to settle: long against how late a busy computer runs the next line.
+    emu.place(30.0, settle_s=0.5)
     assert emu.receive(T) == b""  # waiting for the load to settle
     assert emu.receive(AT) == b'I4 A "0123456789"\r\n'
-    await asyncio.sleep(0.07)
+    await asyncio.sleep(0.55)
     assert emu.receive(TA) == b"TA A       0.00 g\r\n"
     # Without '@' the balance tares when the load has settled - and not before.
-    emu.place(30.0, settle_s=0.05)
+    emu.place(30.0, settle_s=0.5)
     assert emu.receive(T) == b""
     assert emu.tare_g == 0.0
-    await asyncio.sleep(0.07)
+    await asyncio.sleep(0.55)
     assert emu.receive(TA) == b"T S      30.00 g\r\nTA A      30.00 g\r\n"
 
 

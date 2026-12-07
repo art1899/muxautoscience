@@ -33,6 +33,7 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 import labmux
 import labmux.chat as chat_module
 from labmux import cli
+from labmux._local_http import local_opener
 from labmux.config import build_lab
 from labmux.errors import ConfigurationError
 from labmux.registry import registry
@@ -112,15 +113,14 @@ async def arun(*argv: str, stop: asyncio.Event | None = None) -> tuple[int, str,
 
 
 def _http(method: str, url: str, *, token: str | None = None, body: object = None) -> tuple[int, Any]:
-    """One request to a local server, never through a proxy."""
+    """One request to a local server, never through a proxy, in one piece (see labmux._local_http)."""
     headers = {"Content-Type": "application/json"} if body is not None else {}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=30) as response:
+        with local_opener().open(request, timeout=30) as response:
             raw = response.read()
             return response.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
@@ -691,8 +691,7 @@ def _mcp_post(url: str, token: str, body: object) -> tuple[int, str]:
             "Authorization": f"Bearer {token}",
         },
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=30) as response:
+    with local_opener().open(request, timeout=30) as response:
         return response.status, response.read(4096).decode(errors="replace")
 
 
@@ -1034,11 +1033,17 @@ async def test_audit_tail_follow_prints_new_records_until_stopped(demo: Path) ->
     out = io.StringIO()
     task = asyncio.create_task(cli.amain(["audit", "tail", "-n", "0", "--follow"], stop=stop, stdout=out))
     await asyncio.sleep(0.05)
-    assert out.getvalue() == ""
-    assert (await arun("read", "balance"))[0] == 0
-    with anyio.fail_after(10):
+    assert out.getvalue() == ""  # what was there before is not printed
+    # Records written from now on are.  On a busy computer the follower may not have reached the
+    # end of the file yet when the first of them are written; those then count as old ones, so
+    # the lab is used again until its records show up.
+    with anyio.fail_after(30):
         while "lab.stopped" not in out.getvalue():
-            await asyncio.sleep(0.02)
+            assert (await arun("read", "balance"))[0] == 0
+            for _ in range(50):
+                if "lab.stopped" in out.getvalue():
+                    break
+                await asyncio.sleep(0.02)
     stop.set()
     assert await task == 0
     assert "lab.started" in out.getvalue()

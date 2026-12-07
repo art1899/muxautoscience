@@ -49,7 +49,14 @@ def test_the_chat_says_why_it_is_not_available_and_what_to_do(open_page: Any) ->
     chat = run.page.locator("#chat")
     expect(chat).to_contain_text("The chat is not available here.")
     expect(chat).to_contain_text("Claude is not available in this view of the page")
-    expect(chat).to_contain_text("Open this page from its link on claude.ai")
+    steps = chat.locator(".chat-unavailable li")
+    expect(steps).to_have_text(
+        [
+            "Create or log in to your Claude account",
+            "Reopen the given link and click the duplicate button on the top left drop down menu",
+            "Enjoy :)",
+        ]
+    )
     expect(chat).not_to_contain_text("MCP client")
     expect(run.page.locator("#page-claude-status")).to_have_text("Claude: not available in this view.")
 
@@ -114,6 +121,10 @@ def test_the_api_answers_through_the_page_and_its_gate_holds(open_page: Any) -> 
     assert result["stop"] == [200, "stopped"]
     assert result["jobs"] is True
     assert result["other"] == "blocked"  # only /api/... is answered in the page; the rest is real fetch
+    # That refusal was this test's own request, not the page's: the fixture fails a test on any other.
+    refused = [line for line in run.blocked if "https://example.invalid/api/lab" in line]
+    assert refused
+    run.console[:] = [line for line in run.console if line not in refused]
 
 
 def test_signing_out_and_in_again_needs_no_code(open_page: Any) -> None:

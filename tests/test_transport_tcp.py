@@ -35,7 +35,7 @@ pytestmark = pytest.mark.anyio
 Behaviour = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 
 
-async def eventually(condition: Callable[[], object], within_s: float = 5.0) -> None:
+async def eventually(condition: Callable[[], object], within_s: float = 10.0) -> None:
     """Wait until ``condition()`` is true; fail, rather than hang, if it never is."""
     async with asyncio.timeout(within_s):
         while not condition():
@@ -415,7 +415,8 @@ async def test_an_instrument_that_keeps_talking_after_a_timeout_is_not_sent_the_
 
     async with (
         Instrument(chatter) as instrument,
-        connected(instrument, resync_settle_s=0.1, resync_timeout_s=0.2) as transport,
+        # A quiet window long against a slow machine's pauses: the chatter is never silent that long.
+        connected(instrument, resync_settle_s=1.0, resync_timeout_s=2.0) as transport,
     ):
         await transport.send("START")
         with pytest.raises(CommandTimeoutError):
@@ -426,7 +427,7 @@ async def test_an_instrument_that_keeps_talking_after_a_timeout_is_not_sent_the_
         with pytest.raises(CommunicationError) as info:
             await transport.ask("STATUS?")
         assert not isinstance(info.value, CommandTimeoutError)
-        assert "within 0.2 s" in info.value.message
+        assert "within 2 s" in info.value.message
         assert "nothing was sent" in info.value.message
         assert info.value.hint
         await asyncio.sleep(0.02)
@@ -618,7 +619,12 @@ async def test_the_instrument_hanging_up_while_the_next_command_waits_for_silenc
         while data := await reader.read(65536):
             received.extend(data)
 
-    async with Instrument(behave) as instrument, connected(instrument, timeout_s=30) as transport:
+    # The silence it listens for (5 s) lasts longer than the test takes to hang up, however slow
+    # the machine.
+    async with (
+        Instrument(behave) as instrument,
+        connected(instrument, timeout_s=30, resync_settle_s=5.0, resync_timeout_s=10.0) as transport,
+    ):
         with pytest.raises(CommandTimeoutError):
             await transport.ask("SLOW?", timeout_s=0.05)
         stopping = asyncio.create_task(transport.send("STOP"))

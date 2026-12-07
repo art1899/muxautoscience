@@ -285,7 +285,7 @@ async def test_stop_interrupts_a_thinking_model_and_the_chat_goes_on(lab: Lab, f
         page = {**cookie, **PAGE}
         chat_id = await new_chat(http, page)
         await say(http, chat_id, "Think hard.", page)
-        await asyncio.wait_for(backend.thinking.wait(), 2)
+        await asyncio.wait_for(backend.thinking.wait(), 10)
         busy = await http.post(f"/api/chats/{chat_id}/messages", json={"text": "And?"}, headers=page)
         assert busy.status_code == 409 and error_of(busy)["type"] == "chat_busy"
 
@@ -325,7 +325,7 @@ async def test_stopping_a_turn_leaves_the_lab_s_job_to_the_lab(lab: Lab, fake: F
         assert (
             await http.post(f"/api/approvals/{approval_id}", json={"approved": True}, headers=BEARER)
         ).status_code == 200
-        await job.wait(2)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED
 
 
@@ -337,7 +337,7 @@ async def test_when_nobody_watches_a_running_turn_is_interrupted_and_no_new_one_
         presence = app.state.console.presence
         chat_id = await new_chat(http)
         await say(http, chat_id, "Think hard.")
-        await asyncio.wait_for(backend.thinking.wait(), 2)
+        await asyncio.wait_for(backend.thinking.wait(), 10)
         presence.leave()  # the last page closed
         await fake.advance(29)
         assert chat_of(app, chat_id).busy  # still within the time a reload takes, and more
@@ -362,7 +362,7 @@ async def test_a_turn_started_with_nobody_watching_runs_against_the_clock(lab: L
         chat_id = await new_chat(http)
         await fake.advance(10)
         await say(http, chat_id, "Think hard.")  # allowed: the console was opened 10 s ago
-        await asyncio.wait_for(backend.thinking.wait(), 2)
+        await asyncio.wait_for(backend.thinking.wait(), 10)
         await fake.advance(20)
         await turn_over(app, chat_id)
         assert entries(app, chat_id)[-1]["stop"] == "interrupted"
@@ -426,7 +426,7 @@ async def test_closing_a_chat_closes_its_agent_and_its_turn(lab: Lab, fake: Fake
         chat_id = await new_chat(http)
         chat = chat_of(app, chat_id)
         await say(http, chat_id, "Think hard.")
-        await asyncio.wait_for(backend.thinking.wait(), 2)
+        await asyncio.wait_for(backend.thinking.wait(), 10)
         closed = await http.request("DELETE", f"/api/chats/{chat_id}", json={}, headers=BEARER)
         assert closed.status_code == 200
         assert backend.closed and chat.transcript.closed and not chat.busy
@@ -613,7 +613,7 @@ async def test_shutdown_stops_turns_closes_agents_and_leaves_no_task(lab: Lab, f
         second = await new_chat(http)
         await say(http, first, "Think hard.")
         await say(http, second, "Mix it.")
-        await asyncio.wait_for(thinking.thinking.wait(), 2)
+        await asyncio.wait_for(thinking.thinking.wait(), 10)
         await until(lambda: bool(lab.approvals.pending()))
         chats = [chat_of(app, first), chat_of(app, second)]
         await console_.aclose()

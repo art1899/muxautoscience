@@ -85,11 +85,15 @@ class Human:
         *,
         delay_s: float = 0.0,
         lab: Lab | None = None,
+        gate: asyncio.Event | None = None,
     ) -> None:
         self.action = action
         self.content = {"approve": True} if content is None else content
         self.delay_s = delay_s
         self.lab = lab
+        #: Set by the test when the person is to answer: the answer then comes after whatever the
+        #: test did meanwhile, however slow the machine (a delay would race it).
+        self.gate = gate
         self.asked: list[types.ElicitRequestParams] = []
         #: What the lab itself would show for the request that was pending when the dialog opened.
         self.rendered: list[str] = []
@@ -102,6 +106,8 @@ class Human:
             self.rendered += [request.render() for request in self.lab.approvals.pending()]
         if self.delay_s:
             await asyncio.sleep(self.delay_s)
+        if self.gate is not None:
+            await self.gate.wait()
         return types.ElicitResult(
             action=self.action,  # type: ignore[arg-type]
             content=self.content if self.action == "accept" else None,
@@ -157,7 +163,7 @@ def stray_tasks(before: set[asyncio.Task[Any]]) -> list[str]:
     ]
 
 
-async def settled(condition: Callable[[], bool], timeout_s: float = 2.0) -> None:
+async def settled(condition: Callable[[], bool], timeout_s: float = 10.0) -> None:
     with anyio.fail_after(timeout_s):
         while not condition():
             await asyncio.sleep(0.005)
@@ -258,7 +264,9 @@ async def test_a_client_that_cannot_ask_leaves_the_request_to_the_console(
     async with connect(toolset, mode) as client:
         started = time.monotonic()
         result = await client.call_tool("execute_command", {**MIX, "wait_s": 0.05})
-        assert time.monotonic() - started < 1.5
+        # Not the operator's decision, which never comes, nor the longest wait a call may make (5 s):
+        # room for a slow machine, and still a bound that a call which sat anything out would break.
+        assert time.monotonic() - started < toolset.max_wait_s
         out = data(result)
         assert result.is_error is False
         assert out["status"] == "pending_approval" and "console" in out["next"]
@@ -294,9 +302,10 @@ async def test_a_request_above_the_client_cap_waits_for_the_console(
     url = "http://127.0.0.1:8765/"
     async with connect(toolset, mode, human, console_url=url) as client:
         started = time.monotonic()
-        result = await client.call_tool("execute_command", {**DESTRUCT, "wait_s": 2})
-        # The call does not sit out the approval: it says where the request waits.
-        assert time.monotonic() - started < 1.5
+        result = await client.call_tool("execute_command", {**DESTRUCT, "wait_s": 5})
+        # The call does not sit out the approval: it says where the request waits.  A call that
+        # sat out its wait would take at least the 5 s it was given, however fast the machine.
+        assert time.monotonic() - started < 5
         out = data(result)
         assert result.is_error is False
         assert out["status"] == "pending_approval"
@@ -465,7 +474,8 @@ async def test_asking_again_for_what_waits_at_the_console_does_not_hang(
         assert first["status"] == "pending_approval"
         started = time.monotonic()
         again = data(await client.call_tool("execute_command", DESTRUCT))
-        assert time.monotonic() - started < 1.5
+        # Not the operator's decision, which never comes, nor the longest wait a call may make.
+        assert time.monotonic() - started < toolset.max_wait_s
         assert (again["job_id"], again["status"]) == (first["job_id"], "pending_approval")
     assert len(lab.jobs.recent()) == 1 and len(lab.approvals.pending()) == 1
     assert heater(lab).calls == []
@@ -494,7 +504,8 @@ async def test_a_retry_that_differs_only_in_form_does_not_wait_for_the_console(
         second = data(await client.call_tool("execute_command", again))
         # The call has ended, and so has everything that watched over it.
         await settled(lambda: not stray_tasks(before) and watchers(lab) == idle)
-        assert time.monotonic() - started < 2.0
+        # Not the operator's decision, which never comes, nor the longest wait a call may make.
+        assert time.monotonic() - started < toolset.max_wait_s
         assert (second["job_id"], second["status"]) == (first["job_id"], "pending_approval")
         # Nobody was asked again, and nothing was stacked on the waiting request.
         assert len(human.asked) == 1
@@ -509,7 +520,8 @@ async def test_a_retry_that_differs_only_in_form_does_not_wait_for_the_console(
 async def test_the_same_call_twice_at_once_is_one_job_and_one_run(
     toolset: Toolset, lab: Lab, mode: str
 ) -> None:
-    human = Human("accept", delay_s=0.2)
+    gate = asyncio.Event()
+    human = Human("accept", gate=gate)
     results: list[dict[str, Any]] = []
     async with connect(toolset, mode, human) as client:
 
@@ -520,6 +532,13 @@ async def test_the_same_call_twice_at_once_is_one_job_and_one_run(
             group.start_soon(run)
             await settled(lambda: len(human.asked) == 1)
             group.start_soon(run)
+            # The person answers once the second call is there: put the same question (where the
+            # client asks) or handed the job that waits (where the server asks).
+            if mode == "legacy":
+                await settled(lambda: bool(audit(lab, "command.duplicate")))
+            else:
+                await settled(lambda: len(human.asked) == 2)
+            gate.set()
     assert [result["status"] for result in results] == ["succeeded", "succeeded"]
     assert len({result["job_id"] for result in results}) == 1
     # One dialog where the server asks; where the client asks, each call is shown the one question.
@@ -570,7 +589,8 @@ async def test_two_calls_at_once_get_a_question_and_an_answer_each(
 
 async def test_an_emergency_stop_closes_an_open_question(toolset: Toolset, lab: Lab, mode: str) -> None:
     """The yes that comes after the stop has nothing left to approve."""
-    human = Human("accept", delay_s=0.3)
+    gate = asyncio.Event()
+    human = Human("accept", gate=gate)
     results: list[types.CallToolResult] = []
     async with connect(toolset, mode, human) as client:
 
@@ -583,6 +603,7 @@ async def test_an_emergency_stop_closes_an_open_question(toolset: Toolset, lab: 
             stopped = await client.call_tool("emergency_stop", {"reason": "smoke"})
             assert stopped.is_error is False
             assert lab.approvals.pending() == []
+            gate.set()  # the yes, after the stop
     (result,) = results
     assert data(result)["status"] == "cancelled"
     assert heater(lab).calls == [] and lab.estop.engaged
@@ -635,9 +656,10 @@ async def test_a_dialog_that_times_out_leaves_the_request_to_the_console(
     human = Human("accept", delay_s=0.4)
     async with connect(toolset, mode, human, confirm_timeout_s=0.1) as client:
         started = time.monotonic()
-        result = await client.call_tool("execute_command", MIX)
-        # The call says where the request waits; it does not wait there with it.
-        assert time.monotonic() - started < 1.5
+        result = await client.call_tool("execute_command", {**MIX, "wait_s": 5})
+        # The call says where the request waits; it does not wait there with it.  A call that
+        # sat out its wait would take at least the 5 s it was given, however fast the machine.
+        assert time.monotonic() - started < 5
         out = data(result)
         assert result.is_error is False and out["status"] == "pending_approval"
         (pending,) = lab.approvals.pending()
@@ -674,12 +696,17 @@ async def test_abandoning_a_call_leaves_the_job_to_the_lab(mode: str) -> None:
             idle = watchers(lab)
             before = asyncio.all_tasks()
             run = {"device_id": "hs_1", "command": "run_program", "params": {"steps": 20}}
-            with anyio.move_on_after(0.1) as scope:
-                await client.call_tool("execute_command", run)
+            heater(lab).options.step_s = 0.2  # type: ignore[attr-defined]  # 4 s: it runs on when the call is gone
+            with anyio.CancelScope() as scope:
+                async with anyio.create_task_group() as group:
+                    group.start_soon(client.call_tool, "execute_command", run)
+                    await settled(lambda: any(job.state is JobState.RUNNING for job in lab.jobs.recent()))
+                    scope.cancel()  # the call is abandoned while its job runs
             assert scope.cancelled_caught
             (job,) = lab.jobs.recent()
             assert job.state is JobState.RUNNING
             await settled(lambda: watchers(lab) == idle and not stray_tasks(before))
+            heater(lab).options.step_s = 0.02  # type: ignore[attr-defined]  # the rest, quickly
             # The connection is still good, and the job is there to be followed.
             followed = data(await client.call_tool("get_job", {"job_id": job.id, "wait_s": 5}))
             assert followed["status"] == "succeeded" and followed["result"] == {"steps_done": 20}
@@ -694,12 +721,17 @@ async def test_abandoning_a_call_closes_its_dialog_for_good(
     """A dialog whose call was abandoned can approve nothing any more."""
     if console:
         lab.approvals.attach_channel("console")
-    human = Human("accept", delay_s=0.5)
+    gate = asyncio.Event()
+    human = Human("accept", gate=gate)
     idle = watchers(lab)
     async with connect(toolset, mode, human) as client:
-        with anyio.move_on_after(0.1) as scope:
-            await client.call_tool("execute_command", MIX)
+        with anyio.CancelScope() as scope:
+            async with anyio.create_task_group() as group:
+                group.start_soon(client.call_tool, "execute_command", MIX)
+                await settled(lambda: len(human.asked) == 1)
+                scope.cancel()  # the call is abandoned while its dialog is open
         assert scope.cancelled_caught
+        gate.set()  # and the person says yes after that
         assert len(human.asked) == 1
         if mode == "legacy":
             # The server asked, the call was withdrawn, and with it the question.
@@ -713,7 +745,7 @@ async def test_abandoning_a_call_closes_its_dialog_for_good(
         (pending,) = lab.approvals.pending()
         assert job.state is JobState.PENDING_APPROVAL
         lab.approvals.resolve(pending.id, approved=True, approver="kim")
-        assert await job.wait(2)
+        assert await job.wait(10)
         assert job.state is JobState.SUCCEEDED
         assert audit(lab, "approval.granted")[0]["approver"] == "kim"
     else:
@@ -733,11 +765,14 @@ async def test_an_emergency_stop_outlives_the_call_that_asked_for_it(mode: str) 
         scale.unreachable = True  # its stop() does not return: the sequence takes its full time
         toolset = Toolset(lab, default_wait_s=2, max_wait_s=5)
         async with connect(toolset, mode) as client:
-            with anyio.move_on_after(0.05) as scope:
-                await client.call_tool("emergency_stop", {"reason": "smoke"})
+            with anyio.CancelScope() as scope:
+                async with anyio.create_task_group() as group:
+                    group.start_soon(client.call_tool, "emergency_stop", {"reason": "smoke"})
+                    await settled(lambda: lab.estop.engaged)
+                    scope.cancel()  # the call is abandoned while the stop sequence runs
             assert scope.cancelled_caught
             assert lab.estop.engaged
-            await settled(lambda: bool(audit(lab, "estop.completed")), 3.0)
+            await settled(lambda: bool(audit(lab, "estop.completed")))
             assert heater(lab).stops >= 1
             status = data(await client.call_tool("get_lab_status"))
             assert status["emergency_stop"]["engaged"] is True
@@ -917,7 +952,8 @@ async def test_a_retry_that_differs_only_in_form_is_asked_the_open_question(
         (job,) = lab.jobs.recent()
         started = time.monotonic()
         asked = await client.session.call_tool("execute_command", again, allow_input_required=True)
-        assert time.monotonic() - started < 2.0
+        # Not the decision on the open question, nor the longest wait a call may make.
+        assert time.monotonic() - started < toolset.max_wait_s
         assert isinstance(asked, types.InputRequiredResult)
         assert asked.input_requests == first.input_requests
         assert len(lab.jobs.recent()) == 1 and len(lab.approvals.pending()) == 1
@@ -1012,7 +1048,7 @@ async def test_the_console_was_quicker_than_the_dialog(toolset: Toolset, lab: La
         (pending,) = lab.approvals.pending()
         (job,) = lab.jobs.recent()
         lab.approvals.resolve(pending.id, approved=approved, approver="kim")
-        assert await job.wait(2)
+        assert await job.wait(10)
         answer = NO if approved else YES
         second = await second_round(client, "execute_command", MIX, first, answer)
         assert isinstance(second, types.CallToolResult)
@@ -1030,7 +1066,7 @@ async def test_a_yes_after_the_approval_expired_runs_nothing() -> None:
         async with connect(toolset, "auto", Human()) as client:
             first = await first_round(client, "execute_command", MIX)
             (job,) = lab.jobs.recent()
-            assert await job.wait(2)
+            assert await job.wait(10)
             second = await second_round(client, "execute_command", MIX, first, YES)
             assert isinstance(second, types.CallToolResult)
             out = data(second)
@@ -1226,6 +1262,7 @@ async def test_an_instrument_that_did_not_confirm_its_stop_is_not_buried_in_json
             raise RuntimeError("no reply to STOP")
 
         async with connect(toolset, mode) as client:
+            heater(lab).options.step_s = 1.0  # type: ignore[attr-defined]  # still running when it is cancelled
             run = {"device_id": "hs_1", "command": "run_program", "params": {"steps": 50}, "wait_s": 0}
             job_id = data(await client.call_tool("execute_command", run))["job_id"]
             await settled(lambda: lab.jobs.get(job_id).state is JobState.RUNNING)
@@ -1283,7 +1320,7 @@ async def test_a_device_that_is_being_stopped_refuses_for_now_and_a_retry_works(
         async with connect(toolset, mode) as client:
             async with anyio.create_task_group() as group:
                 group.start_soon(client.call_tool, "stop_device", {"device_id": "hs_1"})
-                with anyio.fail_after(2):
+                with anyio.fail_after(10):
                     await stopping.wait()
                 busy = await client.call_tool("execute_command", MIX)
                 out = data(busy)
@@ -1421,7 +1458,7 @@ async def test_progress_of_the_job_reaches_the_client(mode: str) -> None:
             # Nothing is sent for a call that has been answered, whatever the job does next.
             other = {"device_id": "hs_1", "command": "run_program", "params": {"steps": 3}, "wait_s": 0}
             job_id = data(await client.call_tool("execute_command", other))["job_id"]
-            assert await lab.jobs.get(job_id).wait(2)
+            assert await lab.jobs.get(job_id).wait(10)
             await asyncio.sleep(0.05)
             assert len(progress.seen) == count
         assert watchers(lab) == idle

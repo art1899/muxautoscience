@@ -1,14 +1,12 @@
 """Build the browser demonstration of labmux (``site/``) from the repository.
 
-    python examples/browser/build.py [--repo DIR] [--target artifact|web] [--out DIR]
+    python examples/browser/build.py [--repo DIR] [--out DIR] [--runtime DIR]
 
-``--repo``: the labmux source tree (default: the environment variable ``LABMUX_REPO``, else the
-repository that holds this folder as ``examples/browser/``).  ``--target``: ``artifact`` (default)
-for a claude.ai artifact, where the page asks Claude on the viewer's own Claude account and may
-contact no other address; ``web`` for an ordinary website (GitHub Pages), which also offers Claude
-with the visitor's own Anthropic API key and therefore ships the Claude API library (``vendor/``,
-below).  ``--out``: where to write the site, emptied first (default: ``site/`` in this folder for
-the artifact target, ``site-web/`` for the web target).
+The site is published as a claude.ai artifact: inside the claude.ai viewer the page asks Claude on
+the viewer's own Claude account and asks no other address for anything.  ``--repo``: the labmux source
+tree (default: the environment variable ``LABMUX_REPO``, else the repository that holds this folder
+as ``examples/browser/``).  ``--out``: where to write the site, emptied first (default: ``site/`` in
+this folder).  ``--runtime``: the folder with Pyodide's files (default: ``runtime/pyodide-0.29.0/``).
 
 What it writes, and nothing else:
 
@@ -37,12 +35,6 @@ What it writes, and nothing else:
   with.
 * ``THIRD-PARTY-NOTICES.txt``: what software the page carries, under which
   licences.
-* ``vendor/anthropic-sdk.js`` and ``vendor/anthropic-sdk-LICENSES.txt`` (``--target web`` only):
-  the official Anthropic TypeScript SDK bundled into one browser ES module by ``sdk/`` (``npm ci``
-  then ``npm run build`` there; this script runs them when the module is missing or was built from
-  another version), and the licence texts of everything in it.  The page loads the module only when
-  the visitor first uses the API-key way.  ``--target artifact`` ships neither, and nothing in the
-  page then names them.
 
 No archive is shipped: the site must not contain a .whl, .zip or .tar file.
 
@@ -81,13 +73,11 @@ __all__ = [
     "PACKAGES",
     "PYODIDE_CORE",
     "PYODIDE_VERSION",
-    "TARGETS",
     "assemble",
     "build",
     "default_out",
     "default_repo",
     "needed_packages",
-    "sdk_bundle",
 ]
 
 HERE = Path(__file__).resolve().parent
@@ -97,16 +87,6 @@ STATIC = Path("src/labmux/web/static")
 PACKAGE = Path("src/labmux")
 BENCH = Path("examples/demo/lab.yaml")
 ARCHIVES = (".whl", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".egg")
-
-#: ``artifact``: a claude.ai artifact (Claude on the viewer's account only).  ``web``: an ordinary website
-#: (also Claude with the visitor's own API key, through the Claude API library in ``vendor/``).
-TARGETS = ("artifact", "web")
-SDK_DIR = HERE / "sdk"
-#: Where the web target ships the Claude API library, and the line in bridge.js that names it (the
-#: artifact target leaves the line as it is: an empty name, so the page never offers the API-key way).
-SITE_SDK = "vendor/anthropic-sdk.js"
-SITE_SDK_LICENCES = "vendor/anthropic-sdk-LICENSES.txt"
-SDK_LINE = 'const SDK_MODULE = ""; // build.py --target web names the Claude API library here'
 
 PYODIDE_VERSION = "0.29.0"
 RUNTIME = HERE / "runtime" / f"pyodide-{PYODIDE_VERSION}"
@@ -127,8 +107,6 @@ HONESTY = (
     "labmux running in your browser: every instrument is simulated, nothing leaves this page except "
     "the chat's messages to Claude, and a reload starts a fresh bench."
 )
-#: Shown inside a Claude viewer (bridge.js unhides it), whether or not the viewer offers Claude to the page.
-VIEWER_NOTE = "An API key cannot be used here: pages inside claude.ai may not contact any other address."
 
 OVERLAY = f"""<body>
 <!-- Browser demonstration (build.py): the start overlay. Hidden by bridge.js once the lab runs. -->
@@ -162,68 +140,15 @@ FOOTER = f"""<!-- Browser demonstration (build.py): the line that says what this
     <option value="default">default</option>
     <option value="complex">complex</option>
   </select></label>
-@KEY_CONTROLS@  <p id="page-claude-note" class="page-claude-note" hidden>{VIEWER_NOTE}</p>
   <details class="page-notices">
     <summary>Software in this page</summary>
     <pre>@NOTICES@</pre>
   </details>
 </footer>
-@KEY_DIALOG@</body>"""
-
-#: The web target's content security policy (a website such as GitHub Pages sets no such header; the claude.ai
-#: viewer sets one of its own, and the artifact target gets none).  The browser then loads scripts, styles, images,
-#: fonts and everything else only from the page's own address, and connects (fetch, XHR, WebSocket, EventSource)
-#: only to it and to the Claude API.  Pyodide needs 'unsafe-eval' and 'wasm-unsafe-eval' to compile its
-#: WebAssembly.  A policy cannot stop navigation: a link that is followed, or a script that changes the page's
-#: address, is not covered (the page's own script does neither).  frame-ancestors has no effect in a <meta> policy
-#: and is left out.
-WEB_CSP = (
-    "default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self'; "
-    "img-src 'self' data:; connect-src 'self' blob: https://api.anthropic.com; object-src 'none'; "
-    "base-uri 'none'; form-action 'none'"
-)
-WEB_POLICY = f'<meta http-equiv="Content-Security-Policy" content="{WEB_CSP}">\n'
-
-#: The web target's controls for the API-key way (bridge.js fills the model list and shows what applies).
-KEY_CONTROLS = """  <label hidden>Claude model<select id="page-model"></select></label>
-  <button type="button" id="page-key-button" class="btn btn-quiet page-key-button" hidden>Enter API key</button>
-"""
-
-#: The web target's dialog for the visitor's key.  No form: nothing is ever submitted anywhere.
-KEY_DIALOG = """<!-- Browser demonstration (build.py, web target): the dialog for your own Anthropic API key. -->
-<dialog id="page-key-dialog" class="page-key-dialog" aria-labelledby="page-key-title">
-  <h2 id="page-key-title">Chat with Claude using your Anthropic API key</h2>
-  <ul class="page-key-facts">
-    <li>The key stays in this browser. It is sent only to api.anthropic.com, together with your
-      messages to the chat and what the simulated lab reports.</li>
-    <li>Usage is charged to the key's account.</li>
-    <li>Create a key in the Claude Console:
-      <a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener noreferrer">platform.claude.com/settings/keys</a>.</li>
-  </ul>
-  <p id="page-key-state" class="page-key-state"></p>
-  <label class="page-key-field">Anthropic API key
-    <input id="page-key-input" type="password" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
-  <label class="page-key-remember"><input id="page-key-remember" type="checkbox"> Remember in this browser</label>
-  <p class="page-key-hint">Without that, the key is kept for this tab only and is gone when you reload. A remembered
-    key is kept in this browser's storage for this site's address (<span id="page-key-origin">this site</span>),
-    where other pages at that address could read it.</p>
-  <p id="page-key-error" class="page-key-error" role="alert" hidden></p>
-  <div class="page-key-buttons">
-    <button type="button" id="page-key-use" class="btn btn-primary">Use this key</button>
-    <button type="button" id="page-key-forget" class="btn">Forget the key</button>
-    <button type="button" id="page-key-close" class="btn btn-quiet">Close</button>
-  </div>
-</dialog>
-"""
+</body>"""
 
 #: (file, exact text, replacement, why).  Each text must occur exactly once in the source.
 CHANGES: list[tuple[str, str, str, str]] = [
-    (
-        "index.html",
-        '<meta charset="utf-8">\n',
-        '<meta charset="utf-8">\n@WEB_POLICY@',
-        "The web target's content security policy goes first in <head>, before anything is loaded.",
-    ),
     (
         "index.html",
         '<link rel="icon" href="/favicon.svg" type="image/svg+xml">',
@@ -538,148 +463,33 @@ def default_repo() -> Path:
     return Path(os.environ.get("LABMUX_REPO") or REPO_ROOT)
 
 
-def default_out(target: str) -> Path:
-    """Where a build of ``target`` goes when ``--out`` is not given: ``site/`` or ``site-web/`` in this folder."""
-    return HERE / ("site-web" if target == "web" else "site")
+def default_out() -> Path:
+    """Where the site goes when ``--out`` is not given: ``site/`` in this folder."""
+    return HERE / "site"
 
 
-# -- the Claude API library (web target only) ------------------------------------------------------
-
-
-def _pinned_sdk(sdk_dir: Path) -> str:
-    try:
-        return str(
-            json.loads((sdk_dir / "package.json").read_text(encoding="utf-8"))["dependencies"][
-                "@anthropic-ai/sdk"
-            ]
-        )
-    except (OSError, ValueError, KeyError) as exc:
-        raise BuildError(
-            f"{sdk_dir / 'package.json'} does not name the version of @anthropic-ai/sdk to bundle"
-        ) from exc
-
-
-def _bundle_info(sdk_dir: Path) -> dict[str, Any] | None:
-    """What ``npm run build`` recorded about the module, if the module is there and is what it recorded."""
-    dist = sdk_dir / "dist"
-    try:
-        info = json.loads((dist / "bundle.json").read_text(encoding="utf-8"))
-        code = (dist / str(info["module"])).read_bytes()
-        (dist / "THIRD-PARTY-LICENSES.txt").stat()
-    except (OSError, ValueError, KeyError):
-        return None
-    if hashlib.sha256(code).hexdigest() != info.get("sha256"):
-        return None
-    return dict(info)
-
-
-def _npm(sdk_dir: Path, *args: str) -> None:
-    npm = shutil.which("npm")
-    if npm is None or shutil.which("node") is None:
-        raise BuildError(
-            "the web target ships the Claude API library, which is bundled from sdk/ with Node.js and npm, and "
-            "node or npm was not found on PATH. Install Node.js 22 (npm comes with it) and build again, or build "
-            "with --target artifact, which does not need the library."
-        )
-    done = subprocess.run([npm, *args], cwd=sdk_dir, capture_output=True, text=True)
-    if done.returncode != 0:
-        tail = (done.stderr or done.stdout).strip()[-1500:]
-        raise BuildError(f"`npm {' '.join(args)}` in {sdk_dir} failed:\n{tail}")
-
-
-def sdk_bundle(sdk_dir: Path = SDK_DIR) -> tuple[bytes, str, dict[str, Any]]:
-    """The Claude API library as one browser ES module: (its bytes, the licence texts, what is in it).
-
-    Built by ``npm ci`` and ``npm run build`` in ``sdk_dir`` when it is missing, damaged or of another
-    version than ``sdk_dir/package.json`` pins.
-    """
-    pinned = _pinned_sdk(sdk_dir)
-    info = _bundle_info(sdk_dir)
-    if info is None or info.get("sdk") != pinned:
-        installed = sdk_dir / "node_modules" / "@anthropic-ai" / "sdk" / "package.json"
-        try:
-            current = json.loads(installed.read_text(encoding="utf-8")).get("version")
-        except (OSError, ValueError):
-            current = None
-        if current != pinned:
-            _npm(sdk_dir, "ci")
-        _npm(sdk_dir, "run", "build")
-        info = _bundle_info(sdk_dir)
-        if info is None or info.get("sdk") != pinned:
-            raise BuildError(
-                f"npm run build in {sdk_dir} did not leave a module of @anthropic-ai/sdk {pinned}"
-            )
-    dist = sdk_dir / "dist"
-    return (
-        (dist / str(info["module"])).read_bytes(),
-        (dist / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8"),
-        info,
-    )
-
-
-def _sdk_notice(info: dict[str, Any]) -> str:
-    lines = [
-        "",
-        f"For the chat with your own API key: the official Anthropic TypeScript SDK (@anthropic-ai/sdk {info['sdk']})",
-        f"- Apache License 2.0 - bundled unchanged, with the packages below, into {SITE_SDK} (esbuild",
-        f"{info['esbuild']}). The page loads it only when you use the chat with an API key. Licence texts:",
-        f"{SITE_SDK_LICENCES}.",
-    ]
-    lines += [
-        f"  {package['name']} {package['version']} - {package['license']}" for package in info["packages"]
-    ]
-    return "\n".join(lines) + "\n"
-
-
-def build(
-    repo: Path,
-    out: Path,
-    runtime: Path = RUNTIME,
-    *,
-    target: str = "artifact",
-    sdk_dir: Path = SDK_DIR,
-) -> dict[str, int]:
+def build(repo: Path, out: Path, runtime: Path = RUNTIME) -> dict[str, int]:
     """Write the site to ``out`` (emptied first); returns the size of each file in bytes."""
-    if target not in TARGETS:
-        raise BuildError(f"unknown target {target!r}: use one of {', '.join(TARGETS)}")
     if not (repo / PACKAGE / "__init__.py").is_file():
         raise BuildError(
             f"{repo} is not a labmux source tree (it has no {PACKAGE.as_posix()}/__init__.py): name one with "
             "--repo or LABMUX_REPO"
         )
-    # Everything that can fail for want of something outside the repository fails before anything is written.
-    sdk = sdk_bundle(sdk_dir) if target == "web" else None
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
     archives, notices = _runtime(runtime, out)
-    if sdk is not None:
-        notices += _sdk_notice(sdk[2])
     for name in STATIC_FILES:
         source = repo / STATIC / name
         if name.endswith((".html", ".js", ".css", ".svg")):
             text = _changed(name, source.read_text(encoding="utf-8"))
             if name == "index.html":
-                for mark in ("@NOTICES@", "@KEY_CONTROLS@", "@KEY_DIALOG@", "@WEB_POLICY@"):
-                    if text.count(mark) != 1:
-                        raise BuildError(f"index.html: the place for {mark} is missing or repeated")
-                text = text.replace("@WEB_POLICY@", WEB_POLICY if sdk is not None else "")
-                text = text.replace("@KEY_CONTROLS@", KEY_CONTROLS if sdk is not None else "")
-                text = text.replace("@KEY_DIALOG@", KEY_DIALOG if sdk is not None else "")
+                if text.count("@NOTICES@") != 1:
+                    raise BuildError("index.html: the place for @NOTICES@ is missing or repeated")
                 text = text.replace("@NOTICES@", html.escape(notices))
             (out / name).write_text(text, encoding="utf-8")
     for name in OWN_FILES:
-        text = (HERE / "page" / name).read_text(encoding="utf-8")
-        if name == "bridge.js":
-            if text.count(SDK_LINE) != 1:
-                raise BuildError(f"bridge.js: expected exactly one line {SDK_LINE!r}")
-            if sdk is not None:
-                text = text.replace(SDK_LINE, f'const SDK_MODULE = "{SITE_SDK}"; // build.py --target web')
-        (out / name).write_text(text, encoding="utf-8")
-    if sdk is not None:
-        (out / "vendor").mkdir()
-        (out / SITE_SDK).write_bytes(sdk[0])
-        (out / SITE_SDK_LICENCES).write_text(sdk[1], encoding="utf-8")
+        (out / name).write_text((HERE / "page" / name).read_text(encoding="utf-8"), encoding="utf-8")
     (out / "THIRD-PARTY-NOTICES.txt").write_text(notices, encoding="utf-8")
     bundle = {
         "labmux_commit": _commit(repo),
@@ -726,25 +536,24 @@ def main() -> int:
         default=None,
         help="the labmux source tree (default: $LABMUX_REPO, else the repository that holds this folder)",
     )
-    parser.add_argument("--target", choices=TARGETS, default="artifact", help="artifact (default) or web")
     parser.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="where to write the site, emptied first (default: site/ here for artifact, site-web/ for web)",
+        help="where to write the site, emptied first (default: site/ in this folder)",
     )
     parser.add_argument("--runtime", type=Path, default=RUNTIME, help="the folder with Pyodide's files")
     ns = parser.parse_args()
     repo = ns.repo if ns.repo is not None else default_repo()
-    out = ns.out if ns.out is not None else default_out(ns.target)
+    out = ns.out if ns.out is not None else default_out()
     try:
-        sizes = build(repo, out, ns.runtime, target=ns.target)
+        sizes = build(repo, out, ns.runtime)
     except BuildError as exc:
         print(f"build failed: {exc}", file=sys.stderr)
         return 1
     for name, size in sizes.items():
         print(f"{size:>10,}  {name}")
-    print(f"{sum(sizes.values()):>10,}  total in {out} ({ns.target} target, labmux from {repo})")
+    print(f"{sum(sizes.values()):>10,}  total in {out} (labmux from {repo})")
     return 0
 
 

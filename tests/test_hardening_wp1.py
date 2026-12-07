@@ -33,6 +33,7 @@ from labmux.jobs import Job
 from labmux.model import DeviceState
 from labmux.safety.rules import CommandRequest, Decision, SafetyRule, Verdict
 from labmux.tools import Toolset
+from toys import ToyHeaterShaker
 
 pytestmark = pytest.mark.anyio
 
@@ -52,6 +53,11 @@ class Spinner(Device):
         self.stop_error: Exception | None = None
         #: This many of the next stops get no reply.
         self.failing_stops = 0
+        #: Set by a test that needs the lid to be opening while it does something: opening then
+        #: lasts until the test sets the event, however slow the machine (not 0.05 s).
+        self.open_lid_until: asyncio.Event | None = None
+        #: Watches that have begun.
+        self.watching = 0
         self.log: list[str] = []
 
     async def stop(self) -> None:
@@ -74,7 +80,10 @@ class Spinner(Device):
     @command(risk=Risk.LOW)
     async def open_lid(self) -> None:
         """Open the lid (takes a moment)."""
-        await asyncio.sleep(0.05)
+        if self.open_lid_until is not None:
+            await self.open_lid_until.wait()
+        else:
+            await asyncio.sleep(0.05)
         self.lid_is_open = True
         self.log.append("lid opened")
 
@@ -98,6 +107,7 @@ class Spinner(Device):
     @command(risk=Risk.SAFE, long_running=True)
     async def watch(self, duration_s: Annotated[float, Q("s", gt=0, le=3600)] = 60) -> dict[str, Any]:
         """Watch the rotor for a while; acts on nothing."""
+        self.watching += 1
         await asyncio.sleep(duration_s)
         return {"speed_rpm": self.rotor_rpm}
 
@@ -146,6 +156,9 @@ class Arm(Device):
         self.stops = 0
         #: One round trip to the instrument, in seconds.
         self.stop_latency = 0.0
+        #: Set by a test that needs the move to be under way while it does something: the move
+        #: then lasts until the test sets the event, however slow the machine (not 0.1 s).
+        self.move_until: asyncio.Event | None = None
         self.log: list[str] = []
 
     async def stop(self) -> None:
@@ -158,7 +171,30 @@ class Arm(Device):
         """Move to a slot (takes a moment)."""
         lid = self.spinner.lid_is_open if self.spinner is not None else None
         self.log.append(f"moved to slot {slot} with lid_open={lid}")
-        await asyncio.sleep(0.1)
+        if self.move_until is not None:
+            await self.move_until.wait()
+        else:
+            await asyncio.sleep(0.1)
+
+
+class ParkingShaker(ToyHeaterShaker):
+    """A heater-shaker with a step that cannot be interrupted and lasts until the test lets it end.
+
+    (Its ``home`` cannot be interrupted either, but it has a hard time limit of 0.2 s: on a slow
+    machine the test could not count on catching it under way, nor on it ending in time.)
+    """
+
+    driver = "test.parking_shaker"
+
+    def setup(self) -> None:
+        super().setup()
+        self.parked = asyncio.Event()
+
+    @command(risk=Risk.MODERATE)
+    async def park(self) -> None:
+        """Park the plate clamp (cannot be interrupted)."""
+        self.calls.append(("park", {}))
+        await self.parked.wait()
 
 
 def spinner_lab(policy: SafetyPolicy | None = None, **kwargs: Any) -> tuple[Lab, Spinner]:
@@ -170,6 +206,13 @@ def spinner_lab(policy: SafetyPolicy | None = None, **kwargs: Any) -> tuple[Lab,
 
 def events(lab: Lab, job_id: str | None = None) -> list[str]:
     return [r["event"] for r in lab.audit.recent(500) if job_id is None or r.get("job") == job_id]
+
+
+async def until(condition: Any, timeout_s: float = 10.0) -> None:
+    """Wait until ``condition()`` is true: for the thing itself, not for a time that a slow machine overruns."""
+    async with asyncio.timeout(timeout_s):
+        while not condition():
+            await asyncio.sleep(0.005)
 
 
 # ---------------------------------------------------------------- SAF-1: re-check under the device lock
@@ -214,14 +257,16 @@ async def test_configured_interlocks_are_evaluated_again_under_the_device_lock()
     lab, cf = spinner_lab(policy)
     arm = Arm("arm_1")
     arm.spinner = cf
+    arm.move_until = asyncio.Event()  # the first move goes on until the lid has been opened
     lab.add_device(arm)
     async with lab:
         first = await lab.submit("arm_1", "move", {"slot": 1})
-        await asyncio.sleep(0.01)
+        await until(lambda: bool(arm.log))
         second = await lab.submit("arm_1", "move", {"slot": 2})  # admitted: the lid is still closed
-        await asyncio.sleep(0.01)
+        await until(lambda: second.state is JobState.QUEUED)
         assert (await lab.execute("cf_1", "open_lid")).state is JobState.SUCCEEDED
-        assert await first.wait(1) and await second.wait(1)
+        arm.move_until.set()
+        assert await first.wait(10) and await second.wait(10)
         assert first.state is JobState.SUCCEEDED
         assert second.state is JobState.FAILED
         assert second.error is not None
@@ -237,7 +282,7 @@ async def test_a_command_queued_behind_a_failure_does_not_run_on_a_device_in_err
     async with lab:
         failing = await lab.submit("cf_1", "slow_fail")
         queued = await lab.submit("cf_1", "nudge")
-        assert await failing.wait(1) and await queued.wait(1)
+        assert await failing.wait(10) and await queued.wait(10)
         assert failing.state is JobState.FAILED
         assert cf.state is DeviceState.ERROR
         assert queued.state is JobState.FAILED
@@ -250,14 +295,16 @@ async def test_a_command_queued_behind_a_failure_does_not_run_on_a_device_in_err
 
 async def test_a_protocol_step_is_checked_again_under_the_device_lock() -> None:
     lab, cf = spinner_lab()
+    cf.open_lid_until = asyncio.Event()  # the lid opens once the protocol has been admitted
     async with lab:
         opening = await lab.submit("cf_1", "open_lid")
-        await asyncio.sleep(0.01)
+        await until(lambda: opening.state is JobState.RUNNING)
         steps = [{"device": "cf_1", "command": "spin", "params": {"speed_rpm": 3000, "duration_s": 0.01}}]
         job = await lab.run_protocol(steps, name="spin down")
         assert isinstance(job, Job)
-        assert await opening.wait(1)
-        assert await job.wait(1)
+        cf.open_lid_until.set()
+        assert await opening.wait(10)
+        assert await job.wait(10)
         assert job.state is JobState.FAILED
         assert job.error is not None
         assert job.error["code"] == "interlock"
@@ -276,7 +323,7 @@ async def test_an_approved_command_is_checked_again_under_the_device_lock() -> N
         job = await lab.execute(
             "cf_1", "spin_fast", ctx=CallContext(actor="claude", approver=approver, approver_trust="operator")
         )
-        assert await opening.wait(1)
+        assert await opening.wait(10)
         assert len(approver.requests) == 1  # asked and approved while the lid was still closed
         assert job.state is JobState.FAILED
         assert job.error is not None
@@ -336,13 +383,15 @@ async def test_a_confirmation_that_becomes_necessary_under_the_lock_stops_an_una
     lab.add_device(arm)
     approver = Approver(True)
     ctx = CallContext(actor="claude", approver=approver, approver_trust="operator")
+    arm.move_until = asyncio.Event()  # the first move goes on until the rotor turns
     async with lab:
         first = await lab.submit("arm_1", "move", {"slot": 1}, ctx=ctx)
-        await asyncio.sleep(0.01)
+        await until(lambda: bool(arm.log))
         second = await lab.submit("arm_1", "move", {"slot": 2}, ctx=ctx)  # nobody needs to be asked yet
-        await asyncio.sleep(0.01)
+        await until(lambda: second.state is JobState.QUEUED)
         cf.rotor_rpm = 3000.0
-        assert await first.wait(1) and await second.wait(1)
+        arm.move_until.set()
+        assert await first.wait(10) and await second.wait(10)
         assert approver.requests == []
         assert second.state is JobState.DENIED
         assert second.error is not None
@@ -521,16 +570,15 @@ async def test_a_cancelled_caller_loses_the_reply_not_the_emergency_stop() -> No
     cf.stop_latency = 0.1
     async with lab:
         job = await lab.submit("cf_1", "spin", {"speed_rpm": 12000, "duration_s": 600})
-        await asyncio.sleep(0.02)
-        assert cf.rotor_rpm == 12000
+        await until(lambda: cf.rotor_rpm == 12000)
         call = asyncio.ensure_future(Toolset(lab).call("emergency_stop", {"reason": "rotor noise"}))
-        await asyncio.sleep(0.02)
+        await until(lambda: "stop() begins" in cf.log)  # the caller gives up while the stop is under way
         call.cancel()
         await asyncio.gather(call, return_exceptions=True)
         assert call.cancelled()
         assert lab.estop.engaged
-        assert await job.wait(1)
-        await asyncio.sleep(0.15)
+        assert await job.wait(10)
+        await until(lambda: "estop.completed" in events(lab))
         assert cf.stops >= 1
         assert cf.rotor_rpm == 0
         assert job.state is JobState.CANCELLED
@@ -544,10 +592,10 @@ async def test_a_cancelled_caller_loses_the_reply_not_the_device_stop() -> None:
     async with lab:
         cf.rotor_rpm = 5000.0
         call = asyncio.ensure_future(lab.stop_device("cf_1", "rotor noise"))
-        await asyncio.sleep(0.02)
+        await until(lambda: "stop() begins" in cf.log)  # the caller gives up while the stop is under way
         call.cancel()
         await asyncio.gather(call, return_exceptions=True)
-        await asyncio.sleep(0.15)
+        await until(lambda: "device.stopped" in events(lab))
         assert cf.stops == 1 and cf.rotor_rpm == 0
         stopped = next(r for r in lab.audit.recent(50) if r["event"] == "device.stopped")
         assert stopped["outcome"] == "stopped"
@@ -559,7 +607,7 @@ async def test_closing_the_lab_waits_for_a_stop_in_progress() -> None:
     await lab.start()
     cf.rotor_rpm = 5000.0
     call = asyncio.ensure_future(lab.emergency_stop("smoke"))
-    await asyncio.sleep(0.02)
+    await until(lambda: "stop() begins" in cf.log)  # the caller gives up while the stop is under way
     call.cancel()
     await asyncio.gather(call, return_exceptions=True)
     await lab.close()  # must not disconnect the device under the stop
@@ -614,16 +662,28 @@ class Stubborn(Device):
 
     def setup(self) -> None:
         self.tidy_s = 0.1
+        #: Set by a test that needs the tidying to outlast a time limit: it then goes on until the
+        #: test sets this event, however slow the machine (tidy_s is not used).
+        self.tidy_until: asyncio.Event | None = None
+        #: Long commands that have begun (their handler is waiting to be interrupted).
+        self.begun = 0
+        #: Long commands that were interrupted and are tidying up.
+        self.tidying = 0
         self.log: list[str] = []
 
     async def stop(self) -> None:
         self.log.append("stop()")
 
     async def _long(self) -> None:
+        self.begun += 1
         try:
             await asyncio.sleep(600)
         except asyncio.CancelledError:
-            await asyncio.sleep(self.tidy_s)
+            self.tidying += 1
+            if self.tidy_until is not None:
+                await self.tidy_until.wait()
+            else:
+                await asyncio.sleep(self.tidy_s)
             self.log.append("handler acts on the instrument")
             raise
 
@@ -644,7 +704,7 @@ async def test_emergency_stop_waits_for_cancelled_jobs_and_stops_their_devices_a
     lab.add_device(dev)
     async with lab:
         job = await lab.submit("st_1", "run")
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.begun > 0)  # it runs
         summary = await lab.emergency_stop("test")
         # When the stop reports, the job has ended and nothing was done to the
         # instrument after the last stop(): the one at once, by the emergency
@@ -664,7 +724,7 @@ async def test_a_stop_is_repeated_after_a_job_that_did_not_end_with_one() -> Non
     lab.add_device(dev)
     async with lab:
         job = await lab.submit("st_1", "observe")
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.begun > 0)  # it runs
         summary = await lab.emergency_stop("test")
         assert job.state is JobState.CANCELLED
         assert job.error is not None and "details" not in job.error
@@ -678,7 +738,7 @@ async def test_a_stop_is_repeated_after_a_job_whose_own_stop_failed() -> None:
     lab, cf = spinner_lab()
     async with lab:
         job = await lab.submit("cf_1", "spin", {"speed_rpm": 12000, "duration_s": 600})
-        await asyncio.sleep(0.02)
+        await until(lambda: cf.rotor_rpm == 12000)  # it runs
         cf.failing_stops = 2  # no reply to the stop of the sequence, none to the command's own
         summary = await lab.stop_device("cf_1", "noise")
         assert job.state is JobState.CANCELLED
@@ -695,7 +755,7 @@ async def test_a_stop_does_not_repeat_the_stop_an_interrupted_command_ended_with
     lab, cf = spinner_lab()
     async with lab:
         job = await lab.submit("cf_1", "spin", {"speed_rpm": 12000, "duration_s": 600})
-        await asyncio.sleep(0.02)
+        await until(lambda: cf.rotor_rpm == 12000)  # it runs
         if how == "stop_device":
             summary = await lab.stop_device("cf_1", "noise")
             assert summary == {"device_id": "cf_1", "outcome": "stopped", "cancelled_jobs": [job.id]}
@@ -716,11 +776,11 @@ async def test_a_stop_does_not_repeat_the_stop_an_interrupted_command_ended_with
 async def test_emergency_stop_says_so_when_a_cancelled_job_is_still_running() -> None:
     lab = Lab("hardening", policy=SafetyPolicy(confirm_at="high", stop_timeout_s=0.05))
     dev = Stubborn("st_1")
-    dev.tidy_s = 0.2
+    dev.tidy_until = asyncio.Event()  # it tidies up for longer than stop_timeout_s, until told
     lab.add_device(dev)
     async with lab:
         job = await lab.submit("st_1", "run")
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.begun > 0)  # it runs
         summary = await lab.emergency_stop("test")
         assert not job.finished
         assert summary["jobs_still_running"] == [job.id]
@@ -728,7 +788,8 @@ async def test_emergency_stop_says_so_when_a_cancelled_job_is_still_running() ->
         assert job.id in summary["warning"] and "st_1" in summary["warning"]
         completed = next(r for r in lab.audit.recent(50) if r["event"] == "estop.completed")
         assert completed["jobs_still_running"] == [job.id]
-        assert await job.wait(1)
+        dev.tidy_until.set()
+        assert await job.wait(10)
         assert job.state is JobState.CANCELLED
 
 
@@ -765,7 +826,7 @@ async def test_a_stop_that_ends_in_a_cancellation_of_the_drivers_own_is_a_failed
     async with lab:
         job = await lab.submit("bad_1", "run")
         spin = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 600})
-        await asyncio.sleep(0.02)
+        await until(lambda: cf.rotor_rpm == 3000)  # it runs
         if how == "emergency_stop":
             summary = await lab.emergency_stop("smoke")
             assert summary["devices"]["bad_1"]["outcome"] == "failed"
@@ -824,8 +885,8 @@ async def test_a_stop_that_ignores_its_time_limit_holds_nothing_up(how: str) -> 
     try:
         job = await lab.submit("df_1", "run")
         spin = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 600})
-        await asyncio.sleep(0.02)
-        async with asyncio.timeout(1):
+        await until(lambda: cf.rotor_rpm == 3000)  # it runs
+        async with asyncio.timeout(10):  # not the deaf device's stop, which never answers
             if how == "emergency_stop":
                 summary = await lab.emergency_stop("smoke")
                 assert summary["devices"]["cf_1"] == {"outcome": "stopped"}
@@ -839,14 +900,14 @@ async def test_a_stop_that_ignores_its_time_limit_holds_nothing_up(how: str) -> 
                 assert "df_1 DID NOT CONFIRM A SAFE STATE" in summary["warning"]
             else:
                 await lab.cancel(job.id)
-            assert await job.wait(1)
+            assert await job.wait(10)
         assert job.state is JobState.CANCELLED
         assert job.error is not None
         assert job.error["details"]["device_stop"]["outcome"] == "failed"
         assert "df_1 DID NOT CONFIRM A SAFE STATE" in job.error["message"]
         assert deaf.state is DeviceState.ERROR
         assert deaf.attempts >= 1
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(10):  # not the deaf device's stop, which never answers
             await lab.close()
     finally:
         deaf.answering = True  # lets whatever is left of those stops end
@@ -919,7 +980,7 @@ async def test_cancelling_a_running_command_stops_the_instrument() -> None:
             "details": {"device_stop": {"device_id": "cf_1", "outcome": "stopped"}},
         }
         assert cf.rotor_rpm == 0 and cf.stops == 1
-        assert await queued.wait(1) and queued.state is JobState.SUCCEEDED
+        assert await queued.wait(10) and queued.state is JobState.SUCCEEDED
         # The stop went out while the device was still held: before the next command.
         assert cf.log.index("stop() done") < cf.log.index("nudge executed")
         assert cf.state is DeviceState.IDLE
@@ -958,7 +1019,7 @@ async def test_a_cancellation_whose_stop_fails_does_not_read_as_safe(failure: st
     lab, cf = spinner_lab(SafetyPolicy(confirm_at="high", stop_timeout_s=0.05))
     async with lab:
         job = await lab.submit("cf_1", "spin", {"speed_rpm": 12000, "duration_s": 600})
-        await asyncio.sleep(0.02)
+        await until(lambda: cf.rotor_rpm == 12000)  # it runs
         if failure == "error":
             cf.stop_error = CommunicationError("no reply to STOP")
         else:
@@ -989,7 +1050,7 @@ async def test_cancelling_a_command_that_only_reads_stops_nothing() -> None:
     async with lab:
         cf.rotor_rpm = 3000.0
         job = await lab.submit("cf_1", "watch", {"duration_s": 600})
-        await asyncio.sleep(0.02)
+        await until(lambda: cf.watching > 0)  # it runs
         await lab.cancel(job.id)
         assert job.state is JobState.CANCELLED
         assert job.error == {"code": "cancelled", "message": "cancelled by local", "retryable": False}
@@ -999,15 +1060,16 @@ async def test_cancelling_a_command_that_only_reads_stops_nothing() -> None:
 async def test_a_job_withdrawn_before_it_ran_stops_nothing() -> None:
     lab, cf = spinner_lab(SafetyPolicy(confirm_at="high", busy_wait_s=1))
     async with lab:
-        running = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 0.1})
-        await asyncio.sleep(0.02)
+        # A second of spin: still under way while the test looks, however slow the machine.
+        running = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 1.0})
+        await until(lambda: cf.rotor_rpm == 3000)
         queued = await lab.submit("cf_1", "nudge")
-        await asyncio.sleep(0.01)
+        await until(lambda: queued.state is JobState.QUEUED)
         await lab.cancel(queued.id)
         assert queued.state is JobState.CANCELLED
         assert queued.error is not None and "details" not in queued.error
         assert cf.stops == 0 and cf.rotor_rpm == 3000  # the spin in progress is not touched
-        assert await running.wait(1) and running.state is JobState.SUCCEEDED
+        assert await running.wait(10) and running.state is JobState.SUCCEEDED
 
 
 async def test_a_second_cancellation_does_not_cut_the_stop_short() -> None:
@@ -1015,43 +1077,47 @@ async def test_a_second_cancellation_does_not_cut_the_stop_short() -> None:
     cf.stop_latency = 0.1
     async with lab:
         job = await lab.submit("cf_1", "spin", {"speed_rpm": 12000, "duration_s": 600})
-        await asyncio.sleep(0.02)
+        await until(lambda: cf.rotor_rpm == 12000)  # it runs
         queued = await lab.submit("cf_1", "nudge")
         first = asyncio.ensure_future(lab.cancel(job.id))
-        await asyncio.sleep(0.03)  # the stop is on its way to the instrument ...
+        await until(lambda: "stop() begins" in cf.log)  # the stop is on its way to the instrument ...
         second = asyncio.ensure_future(lab.cancel(job.id))  # ... when somebody cancels again
         await asyncio.gather(first, second)
         assert job.state is JobState.CANCELLED
         assert cf.stops == 1 and cf.rotor_rpm == 0
         assert job.error is not None
         assert job.error["details"]["device_stop"] == {"device_id": "cf_1", "outcome": "stopped"}
-        assert await queued.wait(1)
+        assert await queued.wait(10)
         assert cf.log.index("stop() done") < cf.log.index("nudge executed")
 
 
 async def test_a_step_that_cannot_be_interrupted_finishes_and_is_not_stopped() -> None:
-    lab = make_lab(SafetyPolicy(confirm_at=None))
+    lab = Lab("hardening", policy=SafetyPolicy(confirm_at=None))
+    hs = ParkingShaker("hs_1")
+    lab.add_device(hs)
     async with lab:
-        hs = lab.device("hs_1")
-        hs.home_delay = 0.1  # type: ignore[attr-defined]
         steps = [
             {"device": "hs_1", "command": "set_target_temperature", "params": {"temperature_c": 37}},
-            {"device": "hs_1", "command": "home"},
+            {"device": "hs_1", "command": "park"},
             {"device": "hs_1", "command": "start_mixing", "params": {"speed_rpm": 300}},
         ]
         job = await lab.run_protocol(steps, name="p")
         assert isinstance(job, Job)
-        await asyncio.sleep(0.03)
+        await until(lambda: job.steps[1]["status"] == "running")
         first = asyncio.ensure_future(lab.cancel(job.id))
-        await asyncio.sleep(0.02)
-        await lab.cancel(job.id)  # asking twice must not turn into an interruption
+        await asyncio.sleep(0)
+        # asking twice must not turn into an interruption
+        second = asyncio.ensure_future(lab.cancel(job.id))
+        await asyncio.sleep(0)
+        hs.parked.set()  # the step ends by itself, after both
+        await second
         await first
         assert job.state is JobState.CANCELLED
         assert [s["status"] for s in job.steps] == ["succeeded", "succeeded", "not_run"]
-        assert hs.stops == 0  # type: ignore[attr-defined]
+        assert hs.stops == 0
         assert job.error is not None and "details" not in job.error
         # What the completed steps did is still in effect, and the job says so.
-        assert hs.target == 37  # type: ignore[attr-defined]
+        assert hs.target == 37
         assert "not undone" in job.error["hint"] and "stop_device" in job.error["hint"]
 
 
@@ -1064,7 +1130,7 @@ async def test_closing_the_lab_cancels_jobs_and_stops_no_device() -> None:
     idle.rotor_rpm = 100.0  # set going earlier; no job is attached to it any more
     job = await lab.submit("cf_1", "spin", {"speed_rpm": 12000, "duration_s": 600})
     watching = await lab.submit("cf_1", "watch", {"duration_s": 600})
-    await asyncio.sleep(0.02)
+    await until(lambda: cf.watching > 0)  # it runs
     await lab.close()
     assert job.state is JobState.CANCELLED and watching.state is JobState.CANCELLED
     # Not a word about a stop of the device, because there was none.
@@ -1080,13 +1146,17 @@ async def test_a_cancellation_under_way_is_seen_through_when_the_lab_closes() ->
     """Somebody cancelled the job just before the shutdown: that stop is theirs, and it is sent."""
     lab = Lab("hardening", policy=SafetyPolicy(confirm_at="high"))
     dev = Stubborn("st_1")
+    dev.tidy_until = asyncio.Event()  # it tidies up until the lab has begun to close
     lab.add_device(dev)
     await lab.start()
     job = await lab.submit("st_1", "run")
-    await asyncio.sleep(0.02)
+    await until(lambda: dev.begun > 0)  # it runs
     cancelling = asyncio.ensure_future(lab.cancel(job.id, ctx=CallContext(actor="pat", operator=True)))
-    await asyncio.sleep(0.02)  # the command is still tidying up ...
-    await lab.close()  # ... when the lab closes
+    await until(lambda: dev.tidying > 0)  # the command is still tidying up ...
+    closing = asyncio.ensure_future(lab.close())  # ... when the lab closes
+    await asyncio.sleep(0)  # (close takes note at once that the lab is closing)
+    dev.tidy_until.set()
+    await closing
     await cancelling
     assert job.state is JobState.CANCELLED
     assert job.error is not None
@@ -1100,18 +1170,28 @@ async def test_a_job_cancelled_or_stopped_while_the_lab_closes_ends_with_a_stop(
     """The shutdown lets a job go without a stop only as long as nobody asks for more."""
     lab = Lab("hardening", policy=SafetyPolicy(confirm_at="high"))
     dev = Stubborn("st_1")
+    dev.tidy_until = asyncio.Event()  # it tidies up until somebody has asked for more
     lab.add_device(dev)
     await lab.start()
     job = await lab.submit("st_1", "run")
-    await asyncio.sleep(0.02)
+    await until(lambda: dev.begun > 0)  # it runs
     closing = asyncio.ensure_future(lab.close())
-    await asyncio.sleep(0.02)  # the shutdown has cancelled the job, which is still tidying up ...
+    await until(lambda: dev.tidying > 0)  # the shutdown has cancelled the job, which is still tidying up ...
+    asked: asyncio.Future[Any]
     if how == "cancel":  # ... when somebody wants it cancelled, or the device stopped
-        await lab.cancel(job.id, ctx=CallContext(actor="pat", operator=True))
+        asked = asyncio.ensure_future(lab.cancel(job.id, ctx=CallContext(actor="pat", operator=True)))
     elif how == "stop_device":
-        assert (await lab.stop_device("st_1", "smoke"))["outcome"] == "stopped"
+        asked = asyncio.ensure_future(lab.stop_device("st_1", "smoke"))
     else:
-        assert (await lab.emergency_stop("smoke"))["devices"] == {"st_1": {"outcome": "stopped"}}
+        asked = asyncio.ensure_future(lab.emergency_stop("smoke"))
+    await until(lambda: "stop()" in dev.log or how == "cancel")  # (cancel takes note at once)
+    await asyncio.sleep(0)
+    dev.tidy_until.set()
+    answer = await asked
+    if how == "stop_device":
+        assert answer["outcome"] == "stopped"
+    elif how == "emergency_stop":
+        assert answer["devices"] == {"st_1": {"outcome": "stopped"}}
     await closing
     assert job.state is JobState.CANCELLED
     assert job.error is not None
@@ -1125,7 +1205,7 @@ async def test_an_emergency_stop_before_closing_leaves_everything_at_rest() -> N
     lab, cf = spinner_lab()
     await lab.start()
     job = await lab.submit("cf_1", "spin", {"speed_rpm": 12000, "duration_s": 600})
-    await asyncio.sleep(0.02)
+    await until(lambda: cf.rotor_rpm == 12000)  # it runs
     await lab.emergency_stop("closing for the day")
     await lab.close()
     assert job.state is JobState.CANCELLED
@@ -1135,14 +1215,15 @@ async def test_an_emergency_stop_before_closing_leaves_everything_at_rest() -> N
 async def test_emergency_stop_stops_again_after_a_job_that_would_not_end_in_time() -> None:
     lab = Lab("hardening", policy=SafetyPolicy(confirm_at="high", stop_timeout_s=0.05))
     dev = Stubborn("st_1")
-    dev.tidy_s = 0.2
+    dev.tidy_until = asyncio.Event()  # it tidies up for longer than stop_timeout_s, until told
     lab.add_device(dev)
     async with lab:
         job = await lab.submit("st_1", "run")
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.begun > 0)  # it runs
         summary = await lab.emergency_stop("test")
         assert summary["jobs_still_running"] == [job.id]
-        assert await job.wait(1)
+        dev.tidy_until.set()
+        assert await job.wait(10)
         # The job's own way out ends with a stop, after the last thing its handler did.
         assert dev.log[-2:] == ["handler acts on the instrument", "stop()"]
         assert job.error is not None
@@ -1164,6 +1245,7 @@ class Opaque(Device):
     def setup(self) -> None:
         self.mode = "swallow"
         self.running = False
+        self.listening = False
         self.stops = 0
 
     async def stop(self) -> None:
@@ -1198,6 +1280,7 @@ class Opaque(Device):
     @command(risk=Risk.SAFE, long_running=True)
     async def listen(self) -> dict[str, Any]:
         """Listen for a while; acts on nothing."""
+        self.listening = True
         return await self._wait(600)
 
 
@@ -1217,7 +1300,7 @@ async def test_an_interrupted_command_is_stopped_whatever_its_handler_made_of_th
     lab, dev = opaque_lab(mode)
     async with lab:
         job = await lab.submit("mx_1", "stir")
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.running)  # it runs
         assert dev.running
         if how == "cancel":
             await lab.cancel(job.id, ctx=CallContext(actor="pat", operator=True))
@@ -1256,7 +1339,7 @@ async def test_a_protocol_step_that_swallows_its_cancellation_is_stopped() -> No
     async with lab:
         protocol = await lab.run_protocol([{"device": "mx_1", "command": "stir"}, {"wait_s": 5}], name="mix")
         assert isinstance(protocol, Job)
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.running)  # step 1 runs
         await lab.cancel(protocol.id)
         assert protocol.state is JobState.CANCELLED
         assert protocol.error is not None and "during step 1 of 2" in protocol.error["message"]
@@ -1269,7 +1352,7 @@ async def test_a_reading_that_swallows_its_cancellation_is_cancelled_and_stops_n
     lab, dev = opaque_lab("swallow")
     async with lab:
         job = await lab.submit("mx_1", "listen")
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.listening)  # it runs
         await lab.cancel(job.id)
         assert job.state is JobState.CANCELLED
         assert job.error is not None and "details" not in job.error
@@ -1280,7 +1363,7 @@ async def test_closing_the_lab_lets_go_of_a_command_that_swallows_its_cancellati
     lab, dev = opaque_lab("swallow")
     await lab.start()
     job = await lab.submit("mx_1", "stir")
-    await asyncio.sleep(0.02)
+    await until(lambda: dev.running)  # it runs
     await lab.close()
     assert job.state is JobState.CANCELLED
     assert job.error == {"code": "cancelled", "message": "the lab is shutting down", "retryable": False}
@@ -1302,15 +1385,16 @@ async def test_a_cancelled_protocol_does_not_start_the_step_it_was_waiting_to_st
     """The step could not be interrupted once it ran - but it has not begun: it waits for the device."""
     lab, cf = spinner_lab()
     async with lab:
-        spin = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 0.15})
-        await asyncio.sleep(0.02)
+        # A second of spin: the protocol's step still waits behind it when it is cancelled.
+        spin = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 1.0})
+        await until(lambda: cf.rotor_rpm == 3000)  # it runs
         protocol = await lab.run_protocol([{"device": "cf_1", "command": "nudge"}], name="after the spin")
         assert isinstance(protocol, Job)
-        await asyncio.sleep(0.02)  # its step is waiting for the centrifuge
+        await until(lambda: protocol.state is JobState.RUNNING)  # its step is waiting for the centrifuge
         cancelling = asyncio.ensure_future(
             lab.cancel(protocol.id, ctx=CallContext(actor="pat", operator=True))
         )
-        assert await spin.wait(1)
+        assert await spin.wait(10)
         assert spin.state is JobState.SUCCEEDED  # nobody touched the run it was waiting behind
         await cancelling
         assert protocol.state is JobState.CANCELLED
@@ -1391,7 +1475,7 @@ async def test_a_cancelled_protocol_starts_no_further_command_even_if_a_reading_
         assert isinstance(protocol, Job)
         await asyncio.sleep(0.02)  # in the middle of the reading
         await lab.cancel(protocol.id, ctx=CallContext(actor="pat", operator=True))
-        assert await protocol.wait(1)
+        assert await protocol.wait(10)
         assert protocol.state is JobState.CANCELLED
         assert dev.started == 0
         assert protocol.steps[1]["status"] != "succeeded"
@@ -1404,6 +1488,13 @@ async def test_a_cancelled_protocol_starts_no_further_command_even_if_a_reading_
 async def test_stop_device_cancels_a_protocol_that_is_in_a_wait_step() -> None:
     """The reviewer's case: stopped during a pause, the protocol carried on and restarted the shaker."""
     lab = make_lab(SafetyPolicy(confirm_at="high"))
+    # The pause lasts until it is cut short: the stop comes during it, however slow the machine.
+    pause = asyncio.Event()
+
+    async def sleep(seconds: float) -> None:
+        await pause.wait()
+
+    lab.sleep = sleep  # type: ignore[method-assign]
     async with lab:
         hs = lab.device("hs_1")
         tools = Toolset(lab)
@@ -1415,7 +1506,9 @@ async def test_stop_device_cancels_a_protocol_that_is_in_a_wait_step() -> None:
         ]
         started = await tools.call("run_protocol", {"name": "lysis", "steps": steps, "wait_s": 0.03})
         job_id = started.data["job_id"]
-        assert started.data["status"] == "running" and hs.speed == 800  # type: ignore[attr-defined]
+        assert started.data["status"] == "running"
+        await until(lambda: lab.jobs.get(job_id).steps[1]["status"] == "running")
+        assert hs.speed == 800  # type: ignore[attr-defined]
         result = await tools.call(
             "stop_device", {"device_id": "hs_1", "reason": "stop!"}, CallContext(actor="pat")
         )
@@ -1438,7 +1531,7 @@ async def test_stop_device_cancels_a_protocol_that_waits_for_a_property_of_the_d
     arm = Arm("arm_1")
     lab.add_device(arm)
     async with lab:
-        until = {
+        condition = {
             "device": "cf_1",
             "property": "speed_rpm",
             "op": ">",
@@ -1447,11 +1540,11 @@ async def test_stop_device_cancels_a_protocol_that_waits_for_a_property_of_the_d
             "poll_s": 0.05,
         }
         job = await lab.run_protocol(
-            [{"wait_until": until}, {"device": "arm_1", "command": "move"}], name="unload once it turns"
+            [{"wait_until": condition}, {"device": "arm_1", "command": "move"}], name="unload once it turns"
         )
         assert isinstance(job, Job)
         assert job.devices == {"cf_1", "arm_1"}
-        await asyncio.sleep(0.02)
+        await until(lambda: job.steps[0]["status"] == "running")
         summary = await lab.stop_device("cf_1", "noise")
         assert summary == {"device_id": "cf_1", "outcome": "stopped", "cancelled_jobs": [job.id]}
         assert job.state is JobState.CANCELLED
@@ -1474,11 +1567,17 @@ async def test_stop_device_cancels_a_protocol_that_would_come_back_to_the_device
             {"read": {"device": "cf_1", "properties": ["lid_open"]}},
             {"device": "cf_1", "command": "spin", "params": {"speed_rpm": 9000, "duration_s": 600}},
         ]
+        arm.move_until = asyncio.Event()
         job = await lab.run_protocol(steps, name="load and spin")
         assert isinstance(job, Job)
-        await asyncio.sleep(0.03)
+        await until(lambda: job.steps[1]["status"] == "running")
         assert [s["status"] for s in job.steps] == ["succeeded", "running", "pending", "pending"]
-        summary = await lab.stop_device("cf_1", "the lid rattles", ctx=CallContext(actor="pat"))
+        stopping = asyncio.ensure_future(
+            lab.stop_device("cf_1", "the lid rattles", ctx=CallContext(actor="pat"))
+        )
+        await until(lambda: "stop() done" in cf.log)  # the centrifuge is stopped while the arm moves
+        arm.move_until.set()
+        summary = await stopping
         assert summary == {"device_id": "cf_1", "outcome": "stopped", "cancelled_jobs": [job.id]}
         assert job.state is JobState.CANCELLED
         # Nobody asked to stop the arm: its move, which cannot be interrupted,
@@ -1491,7 +1590,7 @@ async def test_stop_device_cancels_a_protocol_that_would_come_back_to_the_device
         assert arm.stops == 0
         assert arm.log == ["moved to slot 1 with lid_open=None"]
         assert cf.stops >= 1
-        await asyncio.sleep(0.15)  # the move would be over by now
+        await asyncio.sleep(0.15)
         assert cf.rotor_rpm == 0
         assert not any(line.startswith("spin started") for line in cf.log)
 
@@ -1499,6 +1598,7 @@ async def test_stop_device_cancels_a_protocol_that_would_come_back_to_the_device
 async def test_an_emergency_stop_still_cuts_short_the_step_a_device_stop_let_finish() -> None:
     lab, cf = spinner_lab(SafetyPolicy(confirm_at="high", stop_timeout_s=0.02))
     arm = Arm("arm_1")
+    arm.move_until = asyncio.Event()  # the move lasts until the emergency stop cuts it short
     lab.add_device(arm)
     async with lab:
         steps = [
@@ -1507,7 +1607,7 @@ async def test_an_emergency_stop_still_cuts_short_the_step_a_device_stop_let_fin
         ]
         job = await lab.run_protocol(steps, name="load and spin")
         assert isinstance(job, Job)
-        await asyncio.sleep(0.01)
+        await until(lambda: bool(arm.log))
         summary = await lab.stop_device("cf_1", "the lid rattles", ctx=CallContext(actor="pat"))
         # The move takes longer than the stop waits: the job is said to be still running.
         assert summary["jobs_still_running"] == [job.id]
@@ -1524,7 +1624,7 @@ async def test_stop_device_withdraws_a_request_that_awaits_approval() -> None:
     async with lab:
         lab.approvals.attach_channel("console")
         job = await lab.submit("cf_1", "spin_fast")
-        await asyncio.sleep(0.01)
+        await until(lambda: job.state is JobState.PENDING_APPROVAL and bool(lab.approvals.pending()))
         assert job.state is JobState.PENDING_APPROVAL
         assert len(lab.approvals.pending()) == 1
         summary = await lab.stop_device("cf_1", "not now", ctx=CallContext(actor="pat"))
@@ -1548,8 +1648,7 @@ async def test_stop_device_withdraws_a_protocol_that_awaits_approval() -> None:
         steps = [{"device": "arm_1", "command": "move"}, {"device": "cf_1", "command": "spin_fast"}]
         job = await lab.run_protocol(steps, name="load and spin")
         assert isinstance(job, Job)
-        await asyncio.sleep(0.01)
-        assert job.state is JobState.PENDING_APPROVAL
+        await until(lambda: job.state is JobState.PENDING_APPROVAL and bool(lab.approvals.pending()))
         summary = await lab.stop_device("cf_1")
         assert summary["cancelled_jobs"] == [job.id]
         assert job.state is JobState.CANCELLED
@@ -1565,12 +1664,12 @@ async def test_stop_device_cancels_every_job_on_the_device_whatever_its_state() 
     async with lab:
         spinning = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 600})
         watching = await lab.submit("cf_1", "watch", {"duration_s": 600})  # only reads: runs alongside
-        await asyncio.sleep(0.02)
+        await until(lambda: spinning.state is JobState.RUNNING and watching.state is JobState.RUNNING)
         queued = await lab.submit("cf_1", "nudge")  # waits for the device
         protocol = await lab.run_protocol([{"device": "cf_1", "command": "nudge"}], name="nudge")  # waits too
         assert isinstance(protocol, Job)
         elsewhere = await lab.submit("arm_1", "move")
-        await asyncio.sleep(0.01)
+        await until(lambda: protocol.state is JobState.RUNNING)
         assert [j.state for j in (spinning, watching, queued, protocol)] == [
             JobState.RUNNING,
             JobState.RUNNING,
@@ -1583,7 +1682,7 @@ async def test_stop_device_cancels_every_job_on_the_device_whatever_its_state() 
         assert all(j.state is JobState.CANCELLED for j in (spinning, watching, queued, protocol))
         assert cf.rotor_rpm == 0 and "nudge executed" not in cf.log
         # The rest of the lab carries on.
-        assert await elsewhere.wait(1) and elsewhere.state is JobState.SUCCEEDED
+        assert await elsewhere.wait(10) and elsewhere.state is JobState.SUCCEEDED
         assert arm.stops == 0
         assert (await lab.execute("cf_1", "nudge")).state is JobState.SUCCEEDED
 
@@ -1599,15 +1698,16 @@ async def test_stop_device_leaves_a_protocol_that_is_done_with_the_device() -> N
             {"device": "arm_1", "command": "move"},
             {"wait_s": 0.02},
         ]
+        arm.move_until = asyncio.Event()  # the move lasts while the test looks
         job = await lab.run_protocol(steps, name="nudge, then move")
         assert isinstance(job, Job)
         assert job.devices == {"cf_1", "arm_1"}
-        await asyncio.sleep(0.03)
-        assert job.steps[2]["status"] == "running"
+        await until(lambda: job.steps[2]["status"] == "running")
         assert job.devices == {"arm_1"}  # what is left of the plan
         summary = await lab.stop_device("cf_1")
         assert summary == {"device_id": "cf_1", "outcome": "stopped", "cancelled_jobs": []}
-        assert await job.wait(1)
+        arm.move_until.set()
+        assert await job.wait(10)
         assert job.state is JobState.SUCCEEDED
         assert job.devices == frozenset()
         assert arm.stops == 0 and cf.stops == 1
@@ -1618,14 +1718,15 @@ async def test_nothing_is_started_on_a_device_while_it_is_being_stopped() -> Non
     lab, cf = spinner_lab()
     arm = Arm("arm_1")
     arm.stop_latency = 0.05
+    arm.move_until = asyncio.Event()  # the move goes on until the test has seen what it came to see
     lab.add_device(arm)
     async with lab:
         steps = [{"device": "arm_1", "command": "move"}, {"device": "cf_1", "command": "nudge"}]
         protocol = await lab.run_protocol(steps, name="load")
         assert isinstance(protocol, Job)
-        await asyncio.sleep(0.02)
+        await until(lambda: bool(arm.log))
         stopping = asyncio.ensure_future(lab.stop_device("cf_1", "noise"))
-        await asyncio.sleep(0.01)
+        await until(lambda: cf.stops == 1)
         # cf_1 has had its stop; the protocol - interrupted in its step on the
         # arm - is still on its way out, and cf_1 will be stopped again after it.
         assert cf.stops == 1 and not protocol.finished
@@ -1638,6 +1739,7 @@ async def test_nothing_is_started_on_a_device_while_it_is_being_stopped() -> Non
         assert not any(line.startswith("spin started") for line in cf.log)
         # Looking is not acting: it goes on.
         assert (await lab.execute("cf_1", "watch", {"duration_s": 0.001})).state is JobState.SUCCEEDED
+        arm.move_until.set()
         summary = await stopping
         assert summary == {"device_id": "cf_1", "outcome": "stopped", "cancelled_jobs": [protocol.id]}
         assert cf.stops == 2
@@ -1652,12 +1754,13 @@ async def test_a_reset_does_not_cut_an_emergency_stop_short() -> None:
     """The latch is released while the stop is still seeing a job out: nothing starts until it is over."""
     lab, cf = spinner_lab()
     dev = Stubborn("st_1")
+    dev.tidy_until = asyncio.Event()  # it tidies up until the test has seen what it came to see
     lab.add_device(dev)
     async with lab:
         first = await lab.submit("st_1", "run")
-        await asyncio.sleep(0.02)
+        await until(lambda: dev.begun > 0)  # it runs
         stopping = asyncio.ensure_future(lab.emergency_stop("smoke"))
-        await asyncio.sleep(0.02)
+        await until(lambda: lab.estop.engaged and bool(dev.log))  # the stop has begun
         assert not first.finished  # interrupted, still tidying up
         await lab.reset_emergency_stop(operator="pat")
         job = await lab.execute("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 0.2})
@@ -1666,6 +1769,7 @@ async def test_a_reset_does_not_cut_an_emergency_stop_short() -> None:
         assert job.error["code"] == "device_busy" and "being stopped" in job.error["message"]
         assert job.started_at is None
         assert not any(line.startswith("spin started") for line in cf.log)
+        dev.tidy_until.set()
         summary = await stopping
         assert summary["cancelled_jobs"] == [first.id] and first.state is JobState.CANCELLED
         assert dev.log == ["stop()", "handler acts on the instrument", "stop()"]
@@ -1686,13 +1790,13 @@ async def test_a_command_cut_short_on_a_busy_device_ends_the_job_that_holds_the_
     lab, cf = spinner_lab()
     async with lab:
         run = await lab.submit("cf_1", "spin", {"speed_rpm": 3000, "duration_s": 600})
-        await asyncio.sleep(0.02)
+        await until(lambda: cf.rotor_rpm == 3000)  # it runs
         trim = await lab.execute("cf_1", "trim", {"duration_s": 5})
         assert trim.state is JobState.FAILED
         assert trim.error is not None
         assert trim.error["code"] == "timeout"
         assert trim.error["details"]["device_stop"] == {"device_id": "cf_1", "outcome": "stopped"}
-        assert await run.wait(1)
+        assert await run.wait(10)
         # The run does not carry on as if nothing had happened to its device.
         assert run.state is JobState.CANCELLED
         assert run.error is not None

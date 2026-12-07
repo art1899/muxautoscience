@@ -81,7 +81,9 @@ class SlowLine(StreamTransport):
         chatter: float = 0,
         **settings: Any,
     ) -> None:
-        settings = {"timeout_s": 0.5, "resync_settle_s": 0.04, "resync_timeout_s": 0.4, **settings}
+        # A generous time limit: an exchange that is to succeed must not run out of time on a
+        # slow machine (one that is to run out of time is given a short limit of its own).
+        settings = {"timeout_s": 5.0, "resync_settle_s": 0.04, "resync_timeout_s": 0.4, **settings}
         super().__init__(**settings)
         self.replies = replies
         self.delay = delay
@@ -310,33 +312,35 @@ async def test_a_line_lost_as_the_settle_period_ends_on_a_busy_event_loop_is_not
 
 
 async def test_a_transport_that_is_in_step_does_not_wait() -> None:
-    line = SlowLine(INSTRUMENT, delay=0.0, resync_settle_s=0.2, resync_timeout_s=1.0)
+    # A resynchronisation listens for a second of silence at least: an exchange that takes less
+    # than that did not wait for one, however slow the machine.
+    line = SlowLine(INSTRUMENT, delay=0.0, resync_settle_s=1.0, resync_timeout_s=5.0)
     await line.open()
     loop = asyncio.get_running_loop()
     started = loop.time()
     for _ in range(5):
         assert await line.ask("TEMP?") == "95.0"
-    assert loop.time() - started < 0.15
+    assert loop.time() - started < 1.0
     # One resynchronisation after an interrupted exchange - and none after that.
     with pytest.raises(CommandTimeoutError):
         await line.ask("NO REPLY", timeout_s=0.01)
     started = loop.time()
     assert await line.ask("TEMP?") == "95.0"
-    assert loop.time() - started >= 0.2
+    assert loop.time() - started >= 1.0
     started = loop.time()
     assert await line.ask("TEMP?") == "95.0"
-    assert loop.time() - started < 0.15
+    assert loop.time() - started < 1.0
 
 
 async def test_a_read_that_times_out_with_nothing_asked_is_not_an_interrupted_exchange() -> None:
-    line = SlowLine(INSTRUMENT, delay=0.0, resync_settle_s=0.2, resync_timeout_s=1.0)
+    line = SlowLine(INSTRUMENT, delay=0.0, resync_settle_s=1.0, resync_timeout_s=5.0)
     await line.open()
     assert await line.ask("TEMP?") == "95.0"
     with pytest.raises(CommandTimeoutError):
         await line.receive(timeout_s=0.01)  # a driver listening for something the instrument may send
     started = asyncio.get_running_loop().time()
     assert await line.ask("TEMP?") == "95.0"
-    assert asyncio.get_running_loop().time() - started < 0.15
+    assert asyncio.get_running_loop().time() - started < 1.0  # no resynchronisation (1 s of silence)
 
 
 async def test_send_and_receive_as_separate_calls_are_one_exchange_when_the_reply_stays_out() -> None:
@@ -370,14 +374,14 @@ async def test_an_exclusive_block_that_fails_after_traffic_leaves_the_transport_
 
 
 async def test_an_exclusive_block_that_fails_before_any_traffic_costs_nothing() -> None:
-    line = SlowLine(INSTRUMENT, delay=0.0, resync_settle_s=0.2, resync_timeout_s=1.0)
+    line = SlowLine(INSTRUMENT, delay=0.0, resync_settle_s=1.0, resync_timeout_s=5.0)
     await line.open()
     with pytest.raises(ValueError):
         async with line.exclusive():
             raise ValueError("could not even build the command")
     started = asyncio.get_running_loop().time()
     assert await line.ask("TEMP?") == "95.0"
-    assert asyncio.get_running_loop().time() - started < 0.15
+    assert asyncio.get_running_loop().time() - started < 1.0  # no resynchronisation (1 s of silence)
 
 
 async def test_a_timeout_the_driver_handles_inside_an_exchange_still_resynchronises() -> None:
@@ -536,13 +540,13 @@ async def test_a_mistake_of_the_caller_that_the_transport_refuses_is_not_an_inte
                 raise DriverError("refusing to send an empty line", hint="Send a command.")
             await super()._write(data)
 
-    line = Strict(INSTRUMENT, delay=0.0, resync_settle_s=0.2, resync_timeout_s=1.0)
+    line = Strict(INSTRUMENT, delay=0.0, resync_settle_s=1.0, resync_timeout_s=5.0)
     await line.open()
     with pytest.raises(DriverError):
         await line.ask("")
     started = asyncio.get_running_loop().time()
     assert await line.ask("TEMP?") == "95.0"
-    assert asyncio.get_running_loop().time() - started < 0.15
+    assert asyncio.get_running_loop().time() - started < 1.0  # no resynchronisation (1 s of silence)
 
 
 async def test_a_resynchronisation_of_the_protocols_own_has_the_same_time_limit() -> None:
@@ -550,14 +554,16 @@ async def test_a_resynchronisation_of_the_protocols_own_has_the_same_time_limit(
         async def _resync(self) -> None:
             await asyncio.sleep(30)
 
-    line = Stuck(resync_settle_s=0.02, resync_timeout_s=0.05)
+    # resync_timeout_s (0.05 s) is what bounds it: not the exchange's 20 s, nor the 30 s it holds on.
+    line = Stuck(resync_settle_s=0.02, resync_timeout_s=0.05, timeout_s=20)
     await line.open()
     with pytest.raises(CommandTimeoutError):
         await line.ask("TEMP?", timeout_s=0.005)
     started = asyncio.get_running_loop().time()
     with pytest.raises(CommunicationError):
         await line.ask("TEMP?")
-    assert asyncio.get_running_loop().time() - started < 0.3
+    # Its resync_timeout_s and room for a slow machine: not the exchange's 20 s, nor any other limit.
+    assert asyncio.get_running_loop().time() - started < line.resync_timeout_s + 2.0
 
 
 async def test_a_transport_that_reads_lines_only_is_resynchronised_line_by_line() -> None:
@@ -612,14 +618,15 @@ def test_the_settings_of_the_resynchronisation_are_checked(settings: dict[str, A
 
 async def test_an_emulated_transport_resynchronises_without_waiting() -> None:
     # An emulator speaks only while it is written to, so nothing can still be on its way.
-    transport = EmulatedTransport(ScriptedEmulator({"A?": "a"}), timeout_s=0.02)
+    # A resynchronisation that waited would listen for a second of silence, however fast the machine.
+    transport = EmulatedTransport(ScriptedEmulator({"A?": "a"}), timeout_s=0.02, resync_settle_s=1.0)
     await transport.open()
     with pytest.raises(CommandTimeoutError):
         await transport.ask("SILENT?")
     transport.inject(b"left over\n")
     started = asyncio.get_running_loop().time()
-    assert await transport.ask("A?", timeout_s=1.0) == "a"
-    assert asyncio.get_running_loop().time() - started < 0.1
+    assert await transport.ask("A?", timeout_s=5.0) == "a"
+    assert asyncio.get_running_loop().time() - started < 1.0
 
 
 class WiredSpinner(Device):
@@ -700,7 +707,7 @@ async def test_a_device_whose_line_cannot_be_resynchronised_goes_out_of_service(
     lab.add_device(spinner)
     async with lab:
         job = await lab.execute("sp_1", "spin", {})
-        await job.wait(5)
+        await job.wait(10)
         assert job.error is not None and job.error["code"] == "timeout"
         assert job.error["details"]["device_stop"]["outcome"] == "failed"
         assert spinner.stop_replies == []  # nobody's reply was taken for the answer to STOP
@@ -924,7 +931,7 @@ async def test_text_that_cannot_be_encoded_is_recorded_escaped_when_it_comes_pas
         with pytest.raises(LabmuxError):
             await lab.execute(f"hs_{LONE}", "start_mixing", {"speed_rpm": 300}, ctx=ctx)
         job = await lab.execute("hs_1", "stop_mixing", {}, ctx=ctx)
-        await job.wait(1)
+        await job.wait(10)
         # before the fix: "audit log write failed (command.rejected)"
         assert not any("audit log write failed" in warning for warning in lab.warnings)
     check = verify_audit_file(path)
@@ -1188,7 +1195,7 @@ async def test_a_second_lab_on_the_same_state_directory_is_refused(tmp_path: Pat
         assert all(device.state is DeviceState.DISCONNECTED for device in second.devices.values())
         await second.close()
         job = await first.execute("hs_1", "stop_mixing", {})  # the first is not disturbed
-        await job.wait(1)
+        await job.wait(10)
     names = [json.loads(line)["event"] for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
     assert names.count("lab.started") == 1
     assert verify_audit_file(tmp_path / "audit.jsonl").ok
@@ -1231,7 +1238,7 @@ async def test_a_second_process_on_the_same_lab_directory_is_refused(tmp_path: P
         assert f"pid {os.getpid()}" in other.stdout
         assert not lab.estop.engaged and latch_file(state) == {"engaged": False}
         job = await lab.execute("hs_1", "set_target_temperature", {"temperature_c": 30})
-        await job.wait(1)
+        await job.wait(10)
         assert job.state.value == "succeeded"
     # Once the lab is closed the directory is free, and what the other process then does holds.
     other = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True, timeout=60)
@@ -1502,7 +1509,7 @@ async def test_deleting_the_latch_file_does_not_release_the_latch(tmp_path: Path
         assert len([w for w in again.warnings if "estop.json" in w]) == 1
         await again.reset_emergency_stop(operator="pat")
         job = await again.execute("hs_1", "set_target_temperature", {"temperature_c": 80})
-        await job.wait(1)
+        await job.wait(10)
         assert job.state.value == "succeeded"
     names = [json.loads(line)["event"] for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
     assert names.index("estop.reset") < names.index("command.succeeded")

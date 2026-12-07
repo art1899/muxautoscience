@@ -88,13 +88,13 @@ include = [
   "README.md", "LICENSE", "NOTICE", "SAFETY.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
   "CODE_OF_CONDUCT.md", "CITATION.cff",
 ]
-# hatch reads only the top-level .gitignore. What the browser demonstration's own .gitignore files keep out of
-# git - built sites, Pyodide's downloaded files, what npm installs - is left out here as well
+# hatch reads only the top-level .gitignore. What the browser demonstration's own .gitignore keeps out of
+# git - built sites, Pyodide's downloaded files - is left out here as well
 # (examples/browser/tests/test_build.py checks that this list follows them).
 exclude = [
-  "examples/browser/site*/", "examples/browser/runtime/", "examples/browser/sdk-research/",
-  "examples/browser/.cdn-cache/", "examples/browser/reading/", "examples/browser/scratch/",
-  "examples/browser/shots/", "examples/browser/review-*/", "examples/browser/sdk/node_modules/",
+  "examples/browser/site*/", "examples/browser/runtime/", "examples/browser/.cdn-cache/",
+  "examples/browser/reading/", "examples/browser/scratch/", "examples/browser/shots/",
+  "examples/browser/review-*/",
 ]
 
 [tool.pytest.ini_options]

@@ -283,7 +283,7 @@ async def test_r4_two_identical_acting_steps_are_asked_once_and_both_run_after_a
     async with lab:
         job = await lab.run_protocol([MIX, MIX], name="twice", ctx=_session(yes))
         assert isinstance(job, Job)
-        await job.wait(5)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED, job.snapshot()
         assert len(yes.requests) == 1
         flagged = [i for i in yes.requests[0].items if i.reasons]
@@ -299,7 +299,7 @@ async def test_r4_nothing_of_a_plan_with_a_repeat_runs_after_a_no(policy: Callab
     async with lab:
         job = await lab.run_protocol([MIX, MIX], name="twice", ctx=_session(no))
         assert isinstance(job, Job)
-        await job.wait(5)
+        await job.wait(10)
         assert job.state is JobState.DENIED
         assert len(no.requests) == 1
         assert [s["status"] for s in job.steps] == ["not_run", "not_run"]
@@ -315,7 +315,7 @@ async def test_r4_ten_identical_steps_are_asked_once() -> None:
         assert [s["needs_approval"] for s in dry["steps"]] == [False] + [True] * 9
         job = await lab.run_protocol([MIX] * 10, name="ten", ctx=_session(yes))
         assert isinstance(job, Job)
-        await job.wait(5)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED, job.snapshot()
         assert len(yes.requests) == 1
         assert [i.step for i in yes.requests[0].items if i.reasons] == list(range(2, 11))
@@ -334,7 +334,7 @@ async def test_r4_identical_steps_further_apart_than_the_window_are_not_asked() 
         apart = [MIX, {"read": {"device": "scale_1"}}, {"wait_s": 0.15}, MIX]
         job = await lab.run_protocol(apart, name="apart", ctx=_session(yes))
         assert isinstance(job, Job)
-        await job.wait(5)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED, job.snapshot()
         assert yes.requests == []
         assert _mixes(lab) == 2
@@ -348,7 +348,7 @@ async def test_r4_identical_read_only_and_idempotent_steps_are_not_asked() -> No
     async with lab:
         job = await lab.run_protocol([weigh, weigh, tare, tare, weigh], name="reads", ctx=_session(yes))
         assert isinstance(job, Job)
-        await job.wait(5)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED, job.snapshot()
         assert yes.requests == []
 
@@ -904,18 +904,24 @@ def test_d2_the_scaffolded_yaml_driver_restricts_its_transport_types(tmp_path: P
 
 
 async def test_d5_a_command_that_waits_for_its_device_says_what_holds_it() -> None:
-    lab = make_lab(SafetyPolicy(confirm_at="high", busy_wait_s=5))
+    lab = make_lab(SafetyPolicy(confirm_at="high", busy_wait_s=60))
+    # Ten seconds of program: it still holds the device whenever this test looks, however slow
+    # the machine; the test then cancels it.
+    lab.device("hs_1").options.step_s = 1.0  # type: ignore[attr-defined]
     async with lab:
         ctx = _session(Approver(True))
         program = await lab.submit("hs_1", "run_program", {"steps": 10}, ctx=ctx)
         await asyncio.sleep(0.05)
         queued = await lab.submit("hs_1", "home", {}, ctx=ctx)
-        await asyncio.sleep(0.05)
+        async with asyncio.timeout(10):
+            while not queued.message:
+                await asyncio.sleep(0.005)
         assert queued.state is JobState.QUEUED
         assert queued.message == (
             f"waiting for hs_1: {program.id} (run_program) holds it - wait for it or cancel it"
         )
-        await queued.wait(5)
+        await lab.cancel(program.id)
+        await queued.wait(10)
         assert queued.state is JobState.SUCCEEDED and queued.message == ""
 
 

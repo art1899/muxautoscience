@@ -1240,6 +1240,12 @@ function upsertCard(req, failure) {
   updateTitle();
   // Deny is the default: if nothing else has the focus, it goes there.
   if (!document.activeElement || document.activeElement === document.body) card.deny.focus();
+  // The wait before Approve (1.5 s for high risk, or what the lab asks) is time for a person to
+  // read the card: it starts when the card can be seen - once this is done and the browser draws
+  // it - not when this page began to build it.  Building and placing a card takes a moment, and
+  // on a slow computer long enough to eat into that time.
+  card.readyAt += performance.now() - now;
+  updateApprove(card);
 }
 
 // What stands in for a request that buildCard could not draw: it says that something is

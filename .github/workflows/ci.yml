@@ -86,11 +86,6 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: examples/browser/sdk/package-lock.json
       - run: python -m pip install -e '.[dev,e2e]'
       - run: python -m playwright install --with-deps chromium
       # Pyodide's files (about 16 MB from cdn.jsdelivr.net), checked against their SHA-256 on every run.
@@ -99,13 +94,7 @@ jobs:
           path: examples/browser/runtime
           key: pyodide-runtime-${{ hashFiles('examples/browser/tools/fetch_runtime.py', 'examples/browser/build.py') }}
       - run: python examples/browser/tools/fetch_runtime.py
-      - name: Bundle the Claude API library (exact versions from package-lock.json)
-        working-directory: examples/browser/sdk
-        run: |
-          npm ci
-          npm run build
-      - run: python examples/browser/build.py --target artifact
-      - run: python examples/browser/build.py --target web
+      - run: python examples/browser/build.py
       - run: python -m pytest examples/browser/tests -q
 
   package:

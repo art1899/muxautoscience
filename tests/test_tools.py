@@ -186,7 +186,7 @@ async def test_run_protocol_tool(tools: Toolset, ctx: CallContext, hs: ToyHeater
 
 async def test_wait_tool(tools: Toolset, hs: ToyHeaterShaker) -> None:
     plain = await tools.call("wait", {"seconds": 0.05})
-    assert 0.04 <= plain.data["waited_s"] <= 1
+    assert 0.04 <= plain.data["waited_s"] <= 3  # the seconds asked for, with room for a slow machine
     assert "remaining_s" not in plain.data
 
     async def warm() -> None:
@@ -201,7 +201,7 @@ async def test_wait_tool(tools: Toolset, hs: ToyHeaterShaker) -> None:
     await task
     assert met.data["condition_met"] is True
     assert met.data["value"] == 37.0
-    assert met.data["waited_s"] < 3
+    assert met.data["waited_s"] < 4  # met before the 4 s it was given ran out
 
     short = Toolset(tools.lab, max_wait_s=0.05)
     capped = await short.call("wait", {"seconds": 10})

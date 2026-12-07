@@ -391,25 +391,65 @@ async def test_f06_unasked_line_is_shown_with_what_it_answers() -> None:
 
 async def test_f06_late_reply_is_not_taken_for_the_next_answer() -> None:
     class Late(EmulatedTransport):
+        """A line that answers while it is listened to, except that its first answer comes late.
+
+        That answer arrives only after the read that waited for it has given up: during the next
+        read that waits for something, or else with the next request, just ahead of its answer -
+        where it would be taken for that answer.  The line is driven by the transport's own reads
+        and writes, not by a clock, so the late answer is late, and every other one in time,
+        however slowly the computer runs.
+        """
+
         def __init__(self, emulator: Emulator, **kwargs: Any) -> None:
             super().__init__(emulator, **kwargs)
-            self.count = 0
+            self.late = b""  # the first answer, until it arrives
+            self.overdue = False  # its read has given up: it arrives with the next use of the line
+            self.arrived = False
+            self.answers: list[bytes] = []  # the others, sent while the driver listens
+
+        def _late_answer_arrives(self) -> None:
+            if self.overdue:
+                self.overdue, self.arrived = False, True
+                self.inject(self.late)
+                self.late = b""
 
         async def _write(self, data: bytes) -> None:
+            self._late_answer_arrives()
             reply = self.emulator.receive(data)
-            if reply:
-                self.count += 1
-                delay = 0.07 if self.count == 1 else 0.04  # the first reply comes after its timeout
-                asyncio.get_running_loop().call_later(delay, self.inject, reply)
+            if reply and not self.late and not self.arrived:
+                self.late = reply
+            elif reply:
+                self.answers.append(reply)
+
+        async def _listened(self, read: Any) -> bytes:
+            if self.current_timeout_s:  # a read that waits, not a look at what is there already
+                self._late_answer_arrives()
+            while self.answers:
+                self.inject(self.answers.pop(0))
+            try:
+                data: bytes = await read
+            except asyncio.CancelledError:  # the read gave up (its time limit)
+                self.overdue = bool(self.late)
+                raise
+            return data
+
+        async def _read_until(self, terminator: bytes) -> bytes:
+            return await self._listened(super()._read_until(terminator))
+
+        async def _read_exactly(self, count: int) -> bytes:
+            return await self._listened(super()._read_exactly(count))
 
     plate = ScriptedEmulator({"RT": "21.3", "RS": "80.0"})
     cls = define(BATH)
-    dev = cls("dev", transport=Late(plate, timeout_s=0.05))
+    line = Late(plate, timeout_s=0.05)  # the time limit only of reads that find nothing
+    dev = cls("dev", transport=line)
     assert isinstance(dev, DeclarativeDevice)
     await dev.connect()
     with pytest.raises(CommandTimeoutError):
         await dev.read("temperature_c")
+    assert line.overdue  # '21.3' is on its way, after its read gave up
     assert await dev.read("target_temperature_c") == 80.0
+    assert line.arrived  # it came before the next request was answered, and was not taken for '80.0'
     assert await dev.read("temperature_c") == 21.3
 
 
@@ -994,21 +1034,73 @@ class Bath(LineEmulator):
         return {"RT": "21.3", "RS": f"{self.setpoint:.1f}"}.get(line)
 
 
-class SlowLine(EmulatedTransport):
-    """A line on which each reply arrives after a delay, and which resynchronises like a real one.
+#: When a piece of a reply arrives, by what the driver does on the line rather than by a clock
+#: (see CuedLine): so that what must come late is late, and what must come in time is in time,
+#: however slowly the computer runs.
+SOON = "soon"  # while the driver listens: at the next read that waits for input
+LATE = "late"  # once the read that waited for the request has ended: at the next read that waits
 
-    ``lines`` maps a message to its answers, one ``[(delay_s, reply), ...]`` per time it is sent
-    (the last one repeats); anything else is answered by the emulator at once.  Unlike a plain
-    emulated transport, it resynchronises by waiting for silence.
+
+class CuedLine(EmulatedTransport):
+    """An emulated line on which pieces of a reply can arrive by cue (:data:`SOON`, :data:`LATE`).
+
+    A piece cued :data:`SOON` arrives at the next read that waits for input - one with a time limit
+    above zero, not a look at what is there already.  One cued :data:`LATE` arrives only after the
+    read that was waiting for its request has ended (with what it read, or at its time limit), at
+    the next read that waits.  Either kind still on its way when the next request is written
+    arrives just after that request went out, ahead of its answer.
+    """
+
+    def __init__(self, emulator: Emulator, **kwargs: Any) -> None:
+        super().__init__(emulator, **kwargs)
+        self._coming: list[tuple[bytes, bool]] = []  # (piece, may arrive now), in order
+
+    def cue(self, when: str, piece: bytes) -> None:
+        assert when in (SOON, LATE), when
+        self._coming.append((piece, when == SOON))
+
+    def _arrive(self, *, everything: bool) -> None:
+        while self._coming and (everything or self._coming[0][1]):
+            self.inject(self._coming.pop(0)[0])
+
+    def _request_written(self) -> None:
+        """Call at the start of ``_write``: what is still on its way arrives with this request."""
+        self._arrive(everything=True)
+
+    async def _heard(self, read: Any) -> bytes:
+        if self.current_timeout_s:  # a read that waits
+            self._arrive(everything=False)
+        try:
+            data: bytes = await read
+        finally:  # the read is over: what was cued late may come now
+            self._coming = [(piece, True) for piece, _ in self._coming]
+        return data
+
+    async def _read_until(self, terminator: bytes) -> bytes:
+        return await self._heard(super()._read_until(terminator))
+
+    async def _read_exactly(self, count: int) -> bytes:
+        return await self._heard(super()._read_exactly(count))
+
+
+class SlowLine(CuedLine):
+    """A line on which each reply arrives after a delay or by cue, and which resynchronises like a
+    real one.
+
+    ``lines`` maps a message to its answers, one ``[(when, reply), ...]`` per time it is sent
+    (the last one repeats), ``when`` being a delay in seconds or a cue (:class:`CuedLine`);
+    anything else is answered by the emulator at once.  Unlike a plain emulated transport, it
+    resynchronises by waiting for silence.
     """
 
     def __init__(
-        self, emulator: Emulator, lines: dict[str, list[list[tuple[float, str]]]], **kwargs: Any
+        self, emulator: Emulator, lines: dict[str, list[list[tuple[float | str, str]]]], **kwargs: Any
     ) -> None:
         super().__init__(emulator, **kwargs)
         self.lines = lines
 
     async def _write(self, data: bytes) -> None:
+        self._request_written()
         text = data.decode().rstrip("\n")
         script = self.lines.get(text)
         replies = (script.pop(0) if len(script) > 1 else script[0]) if script else None
@@ -1016,8 +1108,14 @@ class SlowLine(EmulatedTransport):
             reply = self.emulator.receive(data)
             replies = [(0.0, reply.decode().rstrip("\n"))] if reply else []
         loop = asyncio.get_running_loop()
-        for delay, line in replies:
-            loop.call_later(delay, self.inject, (line + "\n").encode())
+        for when, line in replies:
+            piece = (line + "\n").encode()
+            if isinstance(when, str):
+                self.cue(when, piece)
+            elif when <= 0:
+                self.inject(piece)
+            else:
+                loop.call_later(when, self.inject, piece)
 
     async def _resync(self) -> None:
         await StreamTransport._resync(self)
@@ -1039,12 +1137,11 @@ async def test_v_regression_an_answer_to_a_send_does_not_shift_later_replies() -
 
 async def test_v_regression_a_reply_that_does_not_parse_resynchronises_the_line() -> None:
     """An extra line taken for the next answer must not leave the driver one step behind."""
-    # Every two events that must happen in a given order are at least 30 ms apart: timers on
-    # Windows tick every 15.6 ms, and two lines due within one tick arrive together.  'ALARM' has
-    # to arrive after RS was asked (or it is dropped as input nobody asked for) and before 80.0.
-    timing = {
-        "RT": [[(0.04, "21.3"), (0.09, "ALARM")], [(0.12, "21.3")]],  # once, an extra line after it
-        "RS": [[(0.1, "80.0")]],
+    # 'ALARM' arrives after RS was asked (or it would be dropped as input nobody asked for) and
+    # before RS's answer, which comes only after the driver has given up on RS.
+    timing: dict[str, list[list[tuple[float | str, str]]]] = {
+        "RT": [[(0.0, "21.3"), (LATE, "ALARM")], [(0.0, "21.3")]],  # once, an extra line after it
+        "RS": [[(LATE, "80.0")], [(0.0, "80.0")]],
     }
     transport = SlowLine(ScriptedEmulator({}), timing, timeout_s=0.3, resync_settle_s=0.12)
     dev = define(NO_RULES)("dev", transport=transport)
@@ -1058,16 +1155,19 @@ async def test_v_regression_a_reply_that_does_not_parse_resynchronises_the_line(
     assert await dev.read("target_temperature_c") == 80.0
 
 
-@pytest.mark.parametrize("delay_s", [None, 0.02, 0.06])
-async def test_v_f06_error_answer_to_the_last_send_fails_that_command(delay_s: float | None) -> None:
+@pytest.mark.parametrize("when", [None, SOON])
+async def test_v_f06_error_answer_to_the_last_send_fails_that_command(when: str | None) -> None:
     """v06: an error line answering the last send: belongs to that command, not to the next one."""
     text = BATH + "extensions:\n  commands:\n    beep: {description: Beep., risk: low, send: BEEP}\n"
     bath = Bath(refuse={"BEEP": "ERR 4"})
     cls = define(text)
-    if delay_s is None:
+    if when is None:  # at once
         dev, _ = device(cls, bath)
-    else:
-        slow = {"BEEP": [[(delay_s, "ERR 4")]], "SO 0": [[(delay_s, "OK")]]}
+    else:  # while the driver listens after the send
+        slow: dict[str, list[list[tuple[float | str, str]]]] = {
+            "BEEP": [[(when, "ERR 4")]],
+            "SO 0": [[(when, "OK")]],
+        }
         transport = SlowLine(bath, slow, timeout_s=0.2, resync_settle_s=0.1)
         dev = cls("dev", transport=transport)  # type: ignore[assignment]
     await dev.connect()
@@ -1270,18 +1370,19 @@ def test_v_invalid_option_errors_have_a_hint() -> None:
 # ---------------------------------------------------------------- second verification: replies and stops
 
 
-class Wire(EmulatedTransport):
+class Wire(CuedLine):
     """A line like a real one: replies come after a delay, possibly in pieces; resynchronises by silence.
 
-    ``script`` maps a message to the raw pieces that answer it, ``[(delay_s, bytes), ...]`` (one list
-    per time it is sent; the last repeats); anything else is answered by the emulator after
-    ``latency``.  :meth:`later` makes bytes arrive by themselves.
+    ``script`` maps a message to the raw pieces that answer it, ``[(when, bytes), ...]`` (one list
+    per time it is sent; the last repeats), ``when`` being a delay in seconds or a cue
+    (:class:`CuedLine`); anything else is answered by the emulator after ``latency``.
+    :meth:`later` makes bytes arrive by themselves.
     """
 
     def __init__(
         self,
         emulator: Emulator,
-        script: dict[str, list[list[tuple[float, bytes]]]] | None = None,
+        script: dict[str, list[list[tuple[float | str, bytes]]]] | None = None,
         *,
         latency: float = 0.002,
         **kwargs: Any,
@@ -1292,6 +1393,7 @@ class Wire(EmulatedTransport):
         self.wire: list[str] = []
 
     async def _write(self, data: bytes) -> None:
+        self._request_written()
         text = data.decode().removesuffix(self.write_termination)
         self.wire.append(text)
         plan = self.script.get(text)
@@ -1299,8 +1401,11 @@ class Wire(EmulatedTransport):
         pieces = (plan.pop(0) if len(plan) > 1 else plan[0]) if plan else None
         if pieces is None:
             pieces = [(self.latency, reply)] if reply else []
-        for delay, chunk in pieces:
-            self.later(delay, chunk)
+        for when, chunk in pieces:
+            if isinstance(when, str):
+                self.cue(when, chunk)
+            else:
+                self.later(when, chunk)
 
     def later(self, delay: float, chunk: bytes) -> None:
         asyncio.get_running_loop().call_later(delay, self.inject, chunk)
@@ -1327,7 +1432,7 @@ class Plate(LineEmulator):
 
 
 def namur(
-    script: dict[str, list[list[tuple[float, bytes]]]] | None = None,
+    script: dict[str, list[list[tuple[float | str, bytes]]]] | None = None,
     *,
     timeout_s: float = 0.2,
     settle_s: float = 0.03,
@@ -1354,13 +1459,19 @@ def bench(dev: Device, stop_timeout_s: float = 2.0) -> tuple[Lab, CallContext]:
     return lab, CallContext(actor="model", source="test", approver=Approver(True))
 
 
+@pytest.mark.parametrize("tail", [LATE, 1.0], ids=["at-the-next-read", "after-the-listen"])
 @pytest.mark.parametrize("refused", ["STOP_1", "STOP_4"])
-async def test_v2_a_refusal_split_across_the_listen_is_not_a_confirmed_stop(refused: str) -> None:
+async def test_v2_a_refusal_split_across_the_listen_is_not_a_confirmed_stop(
+    refused: str, tail: str | float, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """'-8' within the listen after the send, '5' after it: the stop was refused all the same."""
-    # The listen is 0.1 s, and each piece is more than one Windows timer tick (15.6 ms) away from
-    # its end: pieces due within the same tick as the end of the listen arrive together with it.
-    dev, wire, _ = namur({refused: [[(0.02, b"-8"), (0.15, b"5\r\n")]]}, settle_s=0.1)
-    lab, _ = bench(dev)
+    # A line that has begun within the listen (0.1 s) is read to its end within a limit of its own
+    # (_LATE_QUIET_STOP_S), not within what is left of the listen.  With tail=1.0 the '5' comes a
+    # second after the request, long after the listen has ended; the line's own limit is raised to
+    # 5 s here so that a busy computer cannot make that second look too late.
+    monkeypatch.setattr("labmux.declarative._LATE_QUIET_STOP_S", 5.0)
+    dev, wire, _ = namur({refused: [[(SOON, b"-8"), (tail, b"5\r\n")]]}, timeout_s=10.0, settle_s=0.1)
+    lab, _ = bench(dev, stop_timeout_s=30.0)
     async with lab:
         report = await lab.emergency_stop("test", ctx=CallContext(actor="pat", source="test"))
     outcome = report["devices"]["dev"]
@@ -1380,20 +1491,23 @@ async def test_v2_a_line_that_begins_before_a_query_is_dropped_whole() -> None:
 
 
 async def test_v2_an_emergency_stop_does_not_wait_for_a_read_of_a_silent_instrument() -> None:
-    """After a short grace the read gives way; its own time limit (2 s) is not waited for."""
-    dev, wire, plate = namur(timeout_s=2.0)
+    """After a short grace the read gives way; its own time limit (10 s) is not waited for."""
+    dev, wire, plate = namur(timeout_s=10.0)
     vars(dev)["_sleep"] = lambda seconds: asyncio.sleep(min(seconds, 0.05))
-    lab, _ = bench(dev, stop_timeout_s=1.0)
+    lab, _ = bench(dev, stop_timeout_s=5.0)
     async with lab:
         plate.silent = True
+        sent = len(wire.wire)
         reading = asyncio.create_task(lab.read("dev", ["temperature_c"]))
-        await asyncio.sleep(0.05)
+        async with asyncio.timeout(10):  # the read has asked, and waits for the answer
+            while "IN_PV_2" not in wire.wire[sent:]:
+                await asyncio.sleep(0.005)
         started = time.perf_counter()
         report = await lab.emergency_stop("test", ctx=CallContext(actor="pat", source="test"))
         took = time.perf_counter() - started
         values = await reading
     assert report["devices"]["dev"] == {"outcome": "stopped"}
-    assert took < 1.0, took  # the grace (0.5 s) and the stop, not the read's time limit first
+    assert took < 5.0, took  # the grace (0.5 s) and the stop, not the read's time limit first
     assert "interrupted by a stop" in values["temperature_c"]["error"]["message"]
     assert wire.wire[-2:] == ["STOP_1", "STOP_4"]
 
@@ -1432,24 +1546,26 @@ async def test_v2_scpi_emergency_stop_during_a_slow_answer_is_confirmed() -> Non
     wire = Wire(
         supply,
         {"SYST:ERR?": [[(0.15, b'0,"No error"\n')], [(0.002, b'0,"No error"\n')]]},
-        timeout_s=1.6,  # an interrupted answer may take that long; once it has come, the line is in step
+        timeout_s=2.0,  # an interrupted answer may take that long; once it has come, the line is in step
         resync_settle_s=0.03,
         resync_timeout_s=0.5,
     )
     dev = cls("dev", transport=wire)
-    lab, ctx = bench(dev)
+    lab, ctx = bench(dev, stop_timeout_s=5.0)
     async with lab:
         job = asyncio.create_task(
             lab.execute("dev", "set_output", {"voltage_v": 5, "current_limit_a": 1}, ctx=ctx)
         )
-        await asyncio.sleep(0.05)
+        async with asyncio.timeout(10):  # SYST:ERR? has gone out; its answer takes 0.15 s
+            while "SYST:ERR?" not in wire.wire[1:]:
+                await asyncio.sleep(0.005)
         started = time.perf_counter()
         report = await lab.emergency_stop("test", ctx=CallContext(actor="pat", source="test"))
         took = time.perf_counter() - started
         await job
     assert report["devices"]["dev"] == {"outcome": "stopped"}, report["devices"]
     assert "OUTP OFF" in wire.wire
-    assert took < 0.8, took
+    assert took < 1.5, took  # not the 2 s that an interrupted answer is waited for at most
 
 
 def test_v2_state_that_only_another_command_returns_is_not_sent() -> None:

@@ -82,7 +82,7 @@ def visa_threads() -> list[str]:
     return [thread.name for thread in threading.enumerate() if thread.name.startswith("labmux-visa")]
 
 
-def wait_until(condition: Callable[[], bool], timeout_s: float = 1.0) -> bool:
+def wait_until(condition: Callable[[], bool], timeout_s: float = 10.0) -> bool:
     deadline = time.monotonic() + timeout_s
     while not condition():
         if time.monotonic() > deadline:
@@ -391,12 +391,12 @@ async def test_silence_is_a_timeout_with_a_useful_hint(sim: str) -> None:
         started = time.monotonic()
         with pytest.raises(CommandTimeoutError) as info:
             await transport.ask("HOLD?")
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < 5  # its 0.05 s with room for a slow machine, not for ever
         assert "no response within 0.05 s" in info.value.message
         assert "powered" in (info.value.hint or "")
         assert info.value.retryable
         assert transport.is_open
-        assert await transport.ask("*IDN?", timeout_s=0.5) == IDN
+        assert await transport.ask("*IDN?", timeout_s=5) == IDN
 
 
 async def test_late_reply_is_not_the_answer_to_the_next_command(sim: str) -> None:

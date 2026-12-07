@@ -214,14 +214,18 @@ async def test_g2_the_emergency_stop_does_not_claim_that_a_braking_rotor_is_at_r
     config = {
         "labmux": 1,
         "safety": {"confirm_at": "never"},
-        "simulation": {"time_scale": 20},
+        "simulation": {"time_scale": 10},
         "devices": {"centrifuge": {"driver": "sim.centrifuge"}},
     }
     lab = build_lab(config, base_dir=tmp_path)
     async with lab:
         await (await lab.submit("centrifuge", "close_door")).wait(5)
         await lab.submit("centrifuge", "spin", {"rcf_xg": 3000, "duration_s": 600})
-        await asyncio.sleep(0.3)
+        # Up to 3000 rpm: braking then takes about a second of real time at this time scale, long
+        # against how late a busy computer reads the rotor after the stop.
+        async with asyncio.timeout(30):
+            while (await lab.read("centrifuge", ["rotor_speed_rpm"]))["rotor_speed_rpm"]["value"] < 3000:
+                await asyncio.sleep(0.01)
         summary = await lab.emergency_stop("test")
         assert summary["devices"] == {"centrifuge": {"outcome": "stopped"}}  # the key stays
         rotor = await lab.read("centrifuge", ["rotor_at_rest"])
@@ -235,7 +239,9 @@ async def test_g2_the_emergency_stop_does_not_claim_that_a_braking_rotor_is_at_r
 
 
 async def test_g2_stop_device_explains_stopped_and_the_failure_phrases_stay() -> None:
-    lab = make_lab(SafetyPolicy(stop_timeout_s=0.05))
+    # Long enough for the shaker to accept the stop on a busy computer too; the balance that never
+    # answers is waited for that long.
+    lab = make_lab(SafetyPolicy(stop_timeout_s=1.0))
     async with lab:
         summary = await lab.stop_device("hs_1", "test")
         assert summary["outcome"] == "stopped" and "warning" not in summary

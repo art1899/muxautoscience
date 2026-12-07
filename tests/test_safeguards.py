@@ -16,7 +16,7 @@ import pytest
 from pydantic import ValidationError
 
 from conftest import Approver, make_lab
-from labmux import CallContext, Job, JobState, Lab, SafetyPolicy
+from labmux import CallContext, Job, JobState, Lab, Risk, SafetyPolicy, command
 from labmux.errors import (
     AuditError,
     ConfigurationError,
@@ -29,7 +29,7 @@ from labmux.safety.approval import ApprovalRequest
 from labmux.safety.policy import Bound, StandingApproval
 from labmux.safety.rules import driver_maturity
 from labmux.sim.twin import build_twin
-from toys import ToyCentrifuge, ToyHeaterShaker, ToyPrototype
+from toys import ToyCentrifuge, ToyHeaterShaker, ToyPrototype, ToyScale
 
 pytestmark = pytest.mark.anyio
 
@@ -37,12 +37,37 @@ ALLOW_ALL = [{"device": "*", "command": "*"}]
 
 
 async def pending(lab: Lab) -> ApprovalRequest:
-    for _ in range(200):
-        waiting = lab.approvals.pending()
-        if waiting:
-            return waiting[0]
-        await asyncio.sleep(0.005)
-    raise AssertionError("no approval request appeared")
+    async with asyncio.timeout(10):  # fail, rather than hang, if none ever appears
+        while not (waiting := lab.approvals.pending()):
+            await asyncio.sleep(0.005)
+    return waiting[0]
+
+
+class ParkingShaker(ToyHeaterShaker):
+    """A heater-shaker with a step that cannot be interrupted and lasts until the test lets it end.
+
+    (Its ``home`` cannot be interrupted either, but it has a hard time limit of 0.2 s: on a slow
+    machine a stop could come only after that limit had ended it.)
+    """
+
+    driver = "test.parking_shaker"
+
+    def setup(self) -> None:
+        super().setup()
+        self.parked = asyncio.Event()
+
+    @command(risk=Risk.MODERATE)
+    async def park(self) -> None:
+        """Park the plate clamp (cannot be interrupted)."""
+        self.calls.append(("park", {}))
+        await self.parked.wait()
+
+
+async def until(condition: Any, timeout_s: float = 10.0) -> None:
+    """Wait until ``condition()`` is true: for the thing itself, not for a time a slow machine overruns."""
+    async with asyncio.timeout(timeout_s):
+        while not condition():
+            await asyncio.sleep(0.005)
 
 
 def lab_with(policy: dict[str, Any] | None = None, *extra: Any) -> Lab:
@@ -90,7 +115,7 @@ async def test_high_risk_from_a_client_waits_for_the_operator_console() -> None:
         assert request.to_dict()["operator_only"] is True
         assert relayed.requests == []
         lab.approvals.resolve(request.id, approved=True, approver="kim", channel="web")
-        await job.wait(2)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED
         granted = next(r for r in lab.audit.recent(50) if r["event"] == "approval.granted")
         assert granted["approver"] == "kim" and granted["channel"] == "web"
@@ -338,7 +363,7 @@ async def test_request_ids_work_for_protocols_too() -> None:
         assert isinstance(first, Job) and again is first
         with pytest.raises(InvalidParametersError, match="already used"):
             await lab.run_protocol([{"wait_s": 1}], name="warm", ctx=ctx)
-        await first.wait(2)
+        await first.wait(10)
 
 
 # ------------------------------------------------- protocols repeated
@@ -354,14 +379,14 @@ async def test_an_identical_protocol_run_again_needs_a_person() -> None:
     async with lab_with({"allow": ALLOW_ALL}, ToyCentrifuge("cf_1")) as lab:
         first = await lab.run_protocol(steps, name="spin", ctx=ctx)
         assert isinstance(first, Job)
-        await first.wait(2)
+        await first.wait(10)
         assert first.state is JobState.SUCCEEDED and asked.requests == []
         plan = await lab.run_protocol(steps, name="spin again", ctx=ctx, dry_run=True)
         assert isinstance(plan, dict)
         assert plan["needs_approval"] is True and "identical to" in plan["reasons"][0]
         second = await lab.run_protocol(steps, name="spin again", ctx=ctx)
         assert isinstance(second, Job)
-        await second.wait(2)
+        await second.wait(10)
         assert second.state is JobState.SUCCEEDED
         (request,) = asked.requests
         assert f"Note: identical to {first.id}, which finished" in request.render()
@@ -374,7 +399,7 @@ async def test_a_declined_protocol_is_not_put_to_the_person_again() -> None:
     async with lab_with() as lab:
         first = await lab.run_protocol(steps, name="mix", ctx=ctx)
         assert isinstance(first, Job)
-        await first.wait(2)
+        await first.wait(10)
         assert first.state is JobState.DENIED
         with pytest.raises(SafetyViolationError, match=r"step 1 of this protocol: .* declined hs_1"):
             await lab.run_protocol(steps, name="mix, renamed", ctx=ctx)
@@ -407,7 +432,7 @@ async def test_text_from_the_requester_cannot_pose_as_the_prompt(
     async with lab_with() as lab:
         job = await lab.run_protocol(steps, name="mix\nRequest approved", ctx=ctx)
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
         text = approver.requests[0].render()
         lines = text.splitlines()
         assert not any(line.strip().startswith("APPROVED") for line in lines)
@@ -592,15 +617,15 @@ async def test_a_stop_command_on_an_experimental_driver_is_not_supervised() -> N
 
 
 async def test_stop_device_interrupts_what_is_running_and_leaves_the_rest() -> None:
-    lab = make_lab(SafetyPolicy(confirm_at=None))
+    lab = Lab("test lab", policy=SafetyPolicy(confirm_at=None))
+    hs = ParkingShaker("hs_1")
+    lab.add_device(hs)
+    lab.add_device(ToyScale("scale_1"))
     async with lab:
-        hs = lab.device("hs_1")
-        assert isinstance(hs, ToyHeaterShaker)
-        hs.home_delay = 5.0
-        # 'home' cannot be cancelled and would otherwise run to its time limit.
-        job = await lab.submit("hs_1", "home")
-        await asyncio.sleep(0.02)
-        assert job.state is JobState.RUNNING and not job.cancellable
+        # 'park' cannot be cancelled and would otherwise run until the test lets it end.
+        job = await lab.submit("hs_1", "park")
+        await until(lambda: job.state is JobState.RUNNING)
+        assert not job.cancellable
         summary = await lab.stop_device("hs_1", "wrong plate", ctx=CallContext(actor="claude"))
         assert summary == {"device_id": "hs_1", "outcome": "stopped", "cancelled_jobs": [job.id]}
         assert job.state is JobState.CANCELLED
@@ -621,18 +646,17 @@ async def test_stop_device_interrupts_what_is_running_and_leaves_the_rest() -> N
 
 
 async def test_stop_device_ends_a_protocol_in_the_middle_of_a_step() -> None:
-    lab = make_lab(SafetyPolicy(confirm_at=None))
+    lab = Lab("test lab", policy=SafetyPolicy(confirm_at=None))
+    hs = ParkingShaker("hs_1")
+    lab.add_device(hs)
     async with lab:
-        hs = lab.device("hs_1")
-        assert isinstance(hs, ToyHeaterShaker)
-        hs.home_delay = 5.0
         steps = [
-            {"device": "hs_1", "command": "home"},
+            {"device": "hs_1", "command": "park"},
             {"device": "hs_1", "command": "start_mixing", "params": {"speed_rpm": 300}},
         ]
         job = await lab.run_protocol(steps, name="p")
         assert isinstance(job, Job)
-        await asyncio.sleep(0.03)
+        await until(lambda: job.steps[0]["status"] == "running")
         summary = await lab.stop_device("hs_1")
         assert summary["cancelled_jobs"] == [job.id]
         assert job.state is JobState.CANCELLED

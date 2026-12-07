@@ -201,23 +201,22 @@ How to set up each client, and what a client can and cannot approve: [mcp.md](..
 
 A static page that runs labmux's own Python code in the browser (Pyodide 0.29.0, shipped with the
 page), with the operator console, the simulated demo bench (`examples/demo/lab.yaml`) and a chat
-that asks Claude to work through labmux's agent loop. It is built in two forms: a claude.ai
-artifact, where the chat runs on the viewer's own Claude account, and a website for GitHub Pages,
-where the visitor enters their own Anthropic API key. Building it needs the Pyodide files it
-downloads and, for the website, Node 22 and npm:
+that asks Claude to work through labmux's agent loop. It is published as a claude.ai artifact; the
+chat runs in a copy of the page that is the visitor's own (claude.ai's "duplicate"), on their own
+Claude account. Building it needs the Pyodide files it downloads:
 
 ```bash
 python examples/browser/tools/fetch_runtime.py
 ```
 
 ```bash
-python examples/browser/build.py --target artifact
+python examples/browser/build.py
 ```
 
 It writes the page to `examples/browser/site/` (about 34 MB, ignored by git) and lists each file with
-its size; `--target web` writes the website to `examples/browser/site-web/`.
+its size.
 
-Its tests (Playwright with Chromium; about eight minutes) are not part of `python -m pytest tests`:
+Its tests (Playwright with Chromium) are not part of `python -m pytest tests`:
 
 ```bash
 python -m pytest examples/browser/tests -q

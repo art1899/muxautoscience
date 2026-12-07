@@ -8,7 +8,7 @@ from typing import Any
 
 from playwright.sync_api import Browser, BrowserContext, Route, expect
 
-from conftest import SITE, PageRun, guard_api, watch_outside
+from conftest import SITE, PageRun, blocked_by_policy, guard_api, watch_outside
 
 HONESTY = (
     "labmux running in your browser: every instrument is simulated, nothing leaves this page except "
@@ -188,6 +188,7 @@ class Framed:
         self.outside: list[str] = []
         self.refused: list[str] = []
         self.errors: list[str] = []
+        self.console: list[str] = []
         watch_outside(self.context, site, self.outside)
         guard_api(self.context, self.refused)
 
@@ -202,6 +203,7 @@ class Framed:
         self.context.route(site + "/__host.html", host)  # same server: no private-network rule in the way
         self.page = self.context.new_page()
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.on("console", lambda message: self.console.append(f"{message.type}: {message.text}"))
         self.page.goto(site + "/__host.html")
         self.frame = self.page.frame_locator("#f")
         expect(self.frame.locator("#page-boot")).to_be_attached(timeout=30_000)
@@ -218,6 +220,7 @@ class Framed:
     def close(self) -> None:
         self.context.close()
         assert self.errors == [] and self.outside == [] and self.refused == []
+        assert blocked_by_policy(self.console) == []
 
 
 def test_in_the_frame_the_viewer_uses(site: str, browser: Browser) -> None:

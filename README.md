@@ -16,23 +16,23 @@ What 0.1 leaves out: [docs/roadmap.md](docs/roadmap.md); changes: [CHANGELOG.md]
 
 ## Try it in your browser
 
-Nothing to install: the simulated demonstration bench, labmux and its operator console run inside one
-web page (labmux's own Python code, under Pyodide), and the console's chat asks Claude to plan and run
-the work through labmux's checks and your approvals. Every instrument is simulated; a reload starts a
-fresh bench.
+Nothing to install: <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (on claude.ai). The page
+runs labmux's own Python code (under Pyodide) with its operator console and the simulated
+demonstration bench; every instrument is simulated, and a reload starts a fresh bench. The console's
+chat asks Claude to plan and run the work through labmux's checks and your approvals.
 
-* **On claude.ai:** <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (public). The chat runs on your
-  own Claude account; the claude.ai viewer is expected to ask you once whether the page may use it. The
-  copy published there is put up by hand from a build of this repository and can lag behind it.
-* **As a website, with your own Anthropic API key:** the same page is built by the GitHub Pages workflow
-  (`.github/workflows/pages.yml`) and will be served at `https://art1899.github.io/muxautoscience/` once
-  GitHub Pages is enabled for this repository, which it is not yet. The key stays in your browser and is
-  sent only to api.anthropic.com.
+To use it with the chat:
 
-Not yet tried: Claude answering the page's chat on either way (the page's tests use stand-ins for
-Claude), and the API-key way with a real key.
+* Create or log in to your Claude account
+* Reopen the given link and click the duplicate button on the top left drop down menu
+* Enjoy :)
+
+Signed out, claude.ai may not show the page at all. On the shared page a visitor who is not its owner
+gets no Claude; in your own copy the chat asks Claude on your own Claude account, after you allow it.
+Everything else on the page - the devices, approvals, the emergency stop, jobs - works without the
+chat.
 [docs/browser-demo.md](docs/browser-demo.md) says what is sent where, what is simulated, how to build
-and test the page, and what has and has not been tried with a real Claude.
+and test the page, and what has and has not been tried.
 
 ## Open in GitHub Codespaces
 

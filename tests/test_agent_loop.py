@@ -150,7 +150,7 @@ def told(outcome: ToolOutcome) -> dict[str, Any]:
     return data
 
 
-async def until(condition: Callable[[], bool], timeout_s: float = 3.0) -> None:
+async def until(condition: Callable[[], bool], timeout_s: float = 10.0) -> None:
     async with asyncio.timeout(timeout_s):
         while not condition():
             await asyncio.sleep(0.002)
@@ -1072,9 +1072,11 @@ async def test_a_request_waiting_for_approval_keeps_waiting_when_the_turn_is_int
 
 
 async def test_an_emergency_stop_under_way_is_carried_through_when_the_turn_is_interrupted() -> None:
-    lab = make_lab(SafetyPolicy(confirm_at=None, stop_timeout_s=0.15))
+    # Long against how late a busy computer runs the test: the shaker's stop is confirmed within it,
+    # and the stop is still under way when the test looks.
+    lab = make_lab(SafetyPolicy(confirm_at=None, stop_timeout_s=2.0))
     async with lab:
-        balance(lab).unreachable = True  # its stop() hangs: the emergency stop takes 0.15 s
+        balance(lab).unreachable = True  # its stop() hangs: the emergency stop takes 2 s
         agent = await agent_for(lab, [call("emergency_stop", reason="smoke"), "unused"])
 
         async with contextlib.aclosing(agent.ask("Stop everything!")) as events:

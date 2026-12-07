@@ -19,7 +19,6 @@ import asyncio
 import contextlib
 import importlib.resources
 import itertools
-import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +31,7 @@ from labmux import CallContext, Lab, Toolset
 from labmux.config import build_lab, load_config
 from labmux.model import Risk
 from labmux.registry import Registry
+from labmux.sim.base import SimClock
 
 pytestmark = pytest.mark.anyio
 
@@ -40,10 +40,29 @@ TEMPLATE = ROOT / "src" / "labmux" / "templates" / "demo_lab.yaml"
 EXAMPLES = ROOT / "examples"
 CONFIGS = [TEMPLATE, EXAMPLES / "demo_lab.yaml", EXAMPLES / "full_bench.yaml", EXAMPLES / "mixed_lab.yaml"]
 
-#: Each scripted scenario must be over within this much real time.  Windows gets more: its timers
-#: tick about every 15.6 ms, so each of a scenario's many short simulated waits takes up to one tick
-#: longer there (the dilution series took 2.9 s on a Windows CI runner and well under 2 s elsewhere).
-SCENARIO_BUDGET_S = 6.0 if sys.platform == "win32" else 2.0
+#: Each scripted scenario must be over within this much real time: the waits of the simulated
+#: instruments in it, at the file's time scale, add up to less.  That sum is taken from what the
+#: simulation asks its clock for (see ``waits``), not from a stopwatch, which on a busy or a
+#: coarse-timed computer (Windows timers tick every 15.6 ms) also counts how long the computer
+#: took to get round to the scenario.
+SCENARIO_BUDGET_S = 2.0
+#: ... and the stopwatch only has to show that it was not run at the speed of real instruments
+#: (minutes): a limit that no busy computer comes near.
+SCENARIO_REAL_LIMIT_S = 30.0
+
+
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The real seconds each wait of a simulated instrument takes at its time scale, in order."""
+    asked: list[float] = []
+    sleep = SimClock.sleep
+
+    async def counted(clock: SimClock, seconds: float) -> None:
+        asked.append(max(0.0, seconds) / clock.speed)
+        await sleep(clock, seconds)
+
+    monkeypatch.setattr(SimClock, "sleep", counted)
+    return asked
 
 
 @contextlib.asynccontextmanager
@@ -294,7 +313,7 @@ async def test_the_demo_seed_gives_the_same_plate_readings_on_every_run(tmp_path
 # ------------------------------------------------- scenario 1: dilution, read
 
 
-async def test_a_dilution_series_read_on_the_plate_reader(tmp_path: Path) -> None:
+async def test_a_dilution_series_read_on_the_plate_reader(tmp_path: Path, waits: list[float]) -> None:
     approver = Approver(True)
     ctx = model_context(approver)
     async with started(TEMPLATE, tmp_path) as lab:
@@ -374,13 +393,16 @@ async def test_a_dilution_series_read_on_the_plate_reader(tmp_path: Path) -> Non
         at_450 = [readings[0]["absorbance_au"][well] for well in row]
         assert all(a > b for a, b in itertools.pairwise(at_450)), at_450
         assert at_450[0] > readings[1]["absorbance_au"]["A1"]  # the dye absorbs at 450, not at 600
-        assert asyncio.get_running_loop().time() - started_at < SCENARIO_BUDGET_S
+        assert asyncio.get_running_loop().time() - started_at < SCENARIO_REAL_LIMIT_S
+        assert waits and sum(waits) < SCENARIO_BUDGET_S, sum(waits)
 
 
 # -------------------------------------------- scenario 2: refused, fixed, done
 
 
-async def test_a_spin_with_the_lid_open_is_refused_then_fixed_then_weighed(tmp_path: Path) -> None:
+async def test_a_spin_with_the_lid_open_is_refused_then_fixed_then_weighed(
+    tmp_path: Path, waits: list[float]
+) -> None:
     approver = Approver(True)
     ctx = model_context(approver)
     async with started(TEMPLATE, tmp_path) as lab:
@@ -437,13 +459,14 @@ async def test_a_spin_with_the_lid_open_is_refused_then_fixed_then_weighed(tmp_p
         assert weighed["result"]["weight_g"] == pytest.approx(0.2513, abs=0.0005)
         assert weighed["result"]["is_stable"] is True
         assert len(approver.requests) == 1
-        assert asyncio.get_running_loop().time() - started_at < SCENARIO_BUDGET_S
+        assert asyncio.get_running_loop().time() - started_at < SCENARIO_REAL_LIMIT_S
+        assert waits and sum(waits) < SCENARIO_BUDGET_S, sum(waits)
 
 
 # ------------------------------------------------- scenario 3: emergency stop
 
 
-async def test_an_emergency_stop_in_the_middle_of_a_long_step(tmp_path: Path) -> None:
+async def test_an_emergency_stop_in_the_middle_of_a_long_step(tmp_path: Path, waits: list[float]) -> None:
     approver = Approver(True)
     ctx = model_context(approver)
     async with started(TEMPLATE, tmp_path) as lab:
@@ -510,7 +533,8 @@ async def test_an_emergency_stop_in_the_middle_of_a_long_step(tmp_path: Path) ->
         # Only a person resets it - not through the tools - and then work resumes.
         await lab.reset_emergency_stop(operator="pat", note="bench wiped, shaker checked")
         await run(tools, "plate_reader", "open_door", ctx)
-        assert asyncio.get_running_loop().time() - started_at < SCENARIO_BUDGET_S
+        assert asyncio.get_running_loop().time() - started_at < SCENARIO_REAL_LIMIT_S
+        assert waits and sum(waits) < SCENARIO_BUDGET_S, sum(waits)
 
 
 @pytest.mark.parametrize("path", [TEMPLATE, EXAMPLES / "full_bench.yaml"], ids=lambda p: p.name)

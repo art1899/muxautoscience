@@ -214,7 +214,7 @@ EXERCISE: dict[type[SimDevice], dict[str, dict[str, Any]]] = {
 NOT_CANCELLABLE_TWICE = {"pick_up_tips", "pick_up_labware", "place_labware", "move_labware"}
 
 
-async def _poll(condition: Callable[[], Awaitable[bool]], *, limit_s: float = 2.0) -> None:
+async def _poll(condition: Callable[[], Awaitable[bool]], *, limit_s: float = 10.0) -> None:
     """Wait (real time, in small steps) until ``condition`` holds."""
     async with asyncio.timeout(limit_s):
         while not await condition():
