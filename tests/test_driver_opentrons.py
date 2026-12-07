@@ -379,8 +379,11 @@ async def test_error_envelopes_of_both_shapes_are_reported() -> None:
 
 
 async def test_a_command_still_running_after_the_wait_is_polled_never_posted_again(protocols: Path) -> None:
-    device, emulator = await connected_robot(protocols)
-    emulator.home_s = 30.0  # longer than the one-second server-side wait
+    # Far longer than the one-second server-side wait: 0.5 s real at SCALE, so that the wait (1 ms
+    # real) still ends with the command under way when its timer fires tens of milliseconds late -
+    # and the driver's own patience (command_wait_s) far longer still.
+    device, emulator = await connected_robot(protocols, command_wait_s=3600)
+    emulator.home_s = 500.0
     await device.invoke("home_gantry")
     sent = requests_of(device)
     posts = [r for r in sent if r.method == "POST" and r.path == "/commands"]

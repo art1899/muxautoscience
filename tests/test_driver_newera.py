@@ -795,9 +795,12 @@ async def test_keypad_stop_mid_stroke_is_an_error_not_a_success() -> None:
         return original_receive(data)
 
     emulator.receive = press_stop  # type: ignore[method-assign]
+    # 50 mL at 1 mL/min: 50 min of pump time, 3 s at time_scale 1000, so the stroke is still under way at the
+    # driver's first poll however late that comes (a timer on Windows ends up to 16 ms late); the key
+    # then ends it at once.
     # A stop ends the stroke without a result, and the stroke did not fail either (labmux.errors).
     with pytest.raises(CommandStoppedError, match="paused"):
-        await device.invoke("withdraw", {"volume_ml": 5.0, "flow_rate_ml_min": 20.0})
+        await device.invoke("withdraw", {"volume_ml": 50.0, "flow_rate_ml_min": 1.0})
     assert await device.read("syringe_contents_ml") is None
 
 

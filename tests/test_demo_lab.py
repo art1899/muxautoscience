@@ -32,6 +32,7 @@ from labmux.config import build_lab, load_config
 from labmux.model import Risk
 from labmux.registry import Registry
 from labmux.sim.base import SimClock
+from labmux.tools import ToolResult
 
 pytestmark = pytest.mark.anyio
 
@@ -66,15 +67,24 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 @contextlib.asynccontextmanager
-async def started(path: Path, state: Path, *, time_scale: float | None = None) -> AsyncIterator[Lab]:
+async def started(
+    path: Path,
+    state: Path,
+    *,
+    time_scale: float | None = None,
+    approval_valid_for_s: float | None = None,
+) -> AsyncIterator[Lab]:
     """Build the lab of ``path`` with its own state directory, start it, and close it afterwards.
 
     :param time_scale: run faster than the file says - only for the longer
         tasks that are not among the brief's timed scenarios.
+    :param approval_valid_for_s: an approval lasts this long instead of the file's hour.
     """
     config, _ = load_config(path)
     if time_scale is not None:
         config.simulation.time_scale = time_scale
+    if approval_valid_for_s is not None:
+        config.safety.approval_valid_for_s = approval_valid_for_s
     lab = build_lab(config, base_dir=state)
     async with lab:
         yield lab
@@ -85,14 +95,40 @@ def model_context(approver: Approver) -> CallContext:
     return CallContext(actor="model", source="test", approver=approver, approver_trust="operator")
 
 
-async def ok(tools: Toolset, tool: str, args: dict[str, Any], ctx: CallContext) -> dict[str, Any]:
-    """Call a tool that must succeed and return its data."""
+#: How many ``get_job`` calls a followed job may take (each waits at most the toolset's ``max_wait_s``):
+#: only a guard against a job that never ends.
+FOLLOW_CALLS = 12
+
+
+async def ok(
+    tools: Toolset, tool: str, args: dict[str, Any], ctx: CallContext, *, follow: bool = False
+) -> dict[str, Any]:
+    """Call a tool that must succeed and return its data.
+
+    :param follow: if the tool returns a job that is still under way, follow it with ``get_job``
+        until it is over, as a model follows a long operation, and judge the finished job.  For
+        scenarios longer than a tool's wait: how fast the computer is then decides how many calls
+        that takes, not the outcome.
+    """
     result = await tools.call(tool, args, ctx)
+    if follow:
+        result = await to_its_end(tools, result, ctx)
     assert not result.is_error, result.data
     data: dict[str, Any] = result.data
     if "status" in data:
         assert data["status"] == "succeeded", data
     return data
+
+
+async def to_its_end(tools: Toolset, result: ToolResult, ctx: CallContext) -> ToolResult:
+    """A tool's answer about a job once the job is over, followed with ``get_job`` as a model follows it."""
+    for _ in range(FOLLOW_CALLS):
+        if result.data.get("finished", True):
+            break
+        result = await tools.call(
+            "get_job", {"job_id": result.data["job_id"], "wait_s": tools.max_wait_s}, ctx
+        )
+    return result
 
 
 async def run(tools: Toolset, device: str, command: str, ctx: CallContext, **params: Any) -> dict[str, Any]:
@@ -376,7 +412,11 @@ async def test_a_dilution_series_read_on_the_plate_reader(tmp_path: Path, waits:
         )
         assert plan["valid"] is True
         assert plan["needs_approval"] is False  # the demo's one standing approval covers transfers
-        done = await ok(tools, "run_protocol", {"name": "Dilution series, row A", "steps": steps}, ctx)
+        # About a second on a fast computer, but it waits on its timers dozens of times: with timers
+        # that fire 50 ms late it takes some 4 s, close to the tool's 5 s wait.  So it is followed to
+        # its end; SCENARIO_REAL_LIMIT_S and SCENARIO_BUDGET_S still bound it.
+        args = {"name": "Dilution series, row A", "steps": steps}
+        done = await ok(tools, "run_protocol", args, ctx, follow=True)
         assert done["status"] == "succeeded"
         assert approver.requests == []
 
@@ -573,41 +613,67 @@ def test_the_notes_say_where_the_simulation_does_not_carry_samples_over() -> Non
 # ---------------------------------------------- the other tasks of the demo
 
 
+#: The wells of the PCR plate that the PCR set-up fills.
+PCR_WELLS = [f"A{n}" for n in range(1, 7)]
+
+
+def pcr_set_up() -> list[Any]:
+    """The pipetting plan of a PCR set-up: 21 steps, seven 20 uL tips of slot 2, 20 uL in each well.
+
+    15 uL of master mix, then 5 uL of each template: small volumes for the 20 uL tips of slot 2.
+    One tip for the master mix across the row, the way the notes give for tips of one's choice -
+    pick up, transfer with that tip, drop - all in one plan.
+    """
+
+    def with_a_small_tip(source: list[str], dest: list[str], volume_ul: float, **more: Any) -> list[Any]:
+        return [
+            {"device": "liquid_handler", "command": "pick_up_tips", "params": {"slot": "2"}},
+            {
+                "device": "liquid_handler",
+                "command": "transfer",
+                "params": {
+                    "source_slot": "3",
+                    "source_wells": source,
+                    "dest_slot": "5",
+                    "dest_wells": dest,
+                    "volume_ul": volume_ul,
+                    "new_tip": "never",
+                    **more,
+                },
+            },
+            {"device": "liquid_handler", "command": "drop_tips", "params": {}},
+        ]
+
+    steps = with_a_small_tip(["B1"], PCR_WELLS, 15)
+    for n, well in enumerate(PCR_WELLS, start=1):
+        steps += with_a_small_tip([f"C{n}"], [well], 5, mix_after_count=2)
+    return steps
+
+
 async def test_a_pcr_set_up_from_pipetting_to_cycling(tmp_path: Path) -> None:
     approver = Approver(True)
     ctx = model_context(approver)
-    # Sealing from cold takes minutes of simulated time; run ten times faster than the file.
-    async with started(TEMPLATE, tmp_path, time_scale=1000) as lab:
+    # At the file's own time scale (100).  An approval lasts an hour of the lab's time, and the lab
+    # counts every real second of the plan - the computer's own delays included - as time_scale
+    # seconds: at 1000, 3.6 real seconds.  The pipetting plan below needs about 105 simulated
+    # seconds, but it waits on its timers about a hundred times; a computer whose timers fire up to
+    # 50 ms late (Windows ticks every 15.6 ms; a busy runner adds more) spends 5 real seconds more on
+    # it - at 100 that is 9 simulated minutes, at 1000 more than the hour.  Sealing from cold and the
+    # cycling take minutes of simulated time, longer than a tool's wait: each job is followed
+    # with get_job to its end, as a model follows a long operation.  About 9 s in all.
+    async with started(TEMPLATE, tmp_path) as lab:
+        assert lab.time_scale == 100
         tools = Toolset(lab, default_wait_s=5, max_wait_s=10)
+
+        async def to_the_end(device: str, command: str, **params: Any) -> dict[str, Any]:
+            args = {"device_id": device, "command": command, "params": params}
+            return await ok(tools, "execute_command", args, ctx, follow=True)
+
         await declare_the_deck(tools, ctx)
-        # 15 uL of master mix, then 5 uL of each template: small volumes for the 20 uL tips of slot 2.
-        # One tip for the master mix across the row, the way the notes give for tips of one's choice -
-        # pick up, transfer with that tip, drop - all in one plan.
-        wells = [f"A{n}" for n in range(1, 7)]
-
-        def with_a_small_tip(source: list[str], dest: list[str], volume_ul: float, **more: Any) -> list[Any]:
-            return [
-                {"device": "liquid_handler", "command": "pick_up_tips", "params": {"slot": "2"}},
-                {
-                    "device": "liquid_handler",
-                    "command": "transfer",
-                    "params": {
-                        "source_slot": "3",
-                        "source_wells": source,
-                        "dest_slot": "5",
-                        "dest_wells": dest,
-                        "volume_ul": volume_ul,
-                        "new_tip": "never",
-                        **more,
-                    },
-                },
-                {"device": "liquid_handler", "command": "drop_tips", "params": {}},
-            ]
-
-        steps = with_a_small_tip(["B1"], wells, 15)
-        for n, well in enumerate(wells, start=1):
-            steps += with_a_small_tip([f"C{n}"], [well], 5, mix_after_count=2)
-        await ok(tools, "run_protocol", {"name": "PCR set-up, row A", "steps": steps}, ctx)
+        wells = PCR_WELLS
+        await ok(
+            tools, "run_protocol", {"name": "PCR set-up, row A", "steps": pcr_set_up()}, ctx, follow=True
+        )
         assert len(approver.requests) == 1  # one plan, one yes (tip handling is not pre-approved)
         handler = lab.device("liquid_handler")
         assert set(handler.sim_pipette_tips_used) == {"2"}  # type: ignore[attr-defined]
@@ -616,11 +682,11 @@ async def test_a_pcr_set_up_from_pipetting_to_cycling(tmp_path: Path) -> None:
             dict.fromkeys(wells, 20.0)
         )
 
-        await run(tools, "plate_sealer", "seal_plate", ctx)
+        await to_the_end("plate_sealer", "seal_plate")
         assert len(approver.requests) == 2
 
-        await run(tools, "thermocycler", "open_door", ctx)
-        await run(tools, "thermocycler", "close_door", ctx)
+        await to_the_end("thermocycler", "open_door")
+        await to_the_end("thermocycler", "close_door")
         profile = [
             {"steps": [{"temperature_c": 95, "hold_s": 60}], "repeat_count": 1},
             {
@@ -633,11 +699,40 @@ async def test_a_pcr_set_up_from_pipetting_to_cycling(tmp_path: Path) -> None:
             },
             {"steps": [{"temperature_c": 72, "hold_s": 120}], "repeat_count": 1},
         ]
-        await run(tools, "thermocycler", "run_profile", ctx, stages=profile, sample_volume_ul=20)
+        await to_the_end("thermocycler", "run_profile", stages=profile, sample_volume_ul=20)
         assert len(approver.requests) == 3
         after = await read(tools, "thermocycler", "profile_stage_index", "door_state")
         assert after["profile_stage_index"] is None
-        await run(tools, "thermocycler", "open_door", ctx)
+        await to_the_end("thermocycler", "open_door")
+
+
+async def test_a_pcr_set_up_whose_approval_is_used_up_half_way_is_not_carried_on(tmp_path: Path) -> None:
+    """The plan's one approval lasts 20 s of the lab's time here, and its pipetting alone takes some
+    105 s by the simulated instruments' own clocks.  So the approval is used up part of the way
+    through, however fast or slow the computer (a slow one only uses it up sooner): the plan stops
+    at the next step that needs it, and is not carried on - or asked again - on the strength of a
+    stale yes."""
+    approver = Approver(True)
+    ctx = model_context(approver)
+    async with started(TEMPLATE, tmp_path, approval_valid_for_s=20) as lab:
+        tools = Toolset(lab, default_wait_s=5, max_wait_s=10)
+        await declare_the_deck(tools, ctx)
+        steps = pcr_set_up()
+        result = await tools.call("run_protocol", {"name": "PCR set-up, row A", "steps": steps}, ctx)
+        result = await to_its_end(tools, result, ctx)
+        job = result.data
+        assert result.is_error and job["status"] == "denied", job
+        assert "an approval is valid for 20 s" in job["error"]["message"], job["error"]
+        assert len(approver.requests) == 1
+        # Under way when it went stale - at least the first tip was used - and stopped well short of
+        # the seventh: what ran stands, nothing after it ran.
+        statuses = [step["status"] for step in job["steps"]]
+        assert statuses[0] == "succeeded" and statuses[-1] == "not_run", statuses
+        handler = lab.device("liquid_handler")
+        used = len(handler.sim_pipette_tips_used.get("2", set()))  # type: ignore[attr-defined]
+        assert 1 <= used < 7, used
+        filled = handler.sim_pipette_well_change_ul.get("5", {})  # type: ignore[attr-defined]
+        assert filled != pytest.approx(dict.fromkeys(PCR_WELLS, 20.0))
 
 
 async def test_adjusting_ph_while_stirring(tmp_path: Path) -> None:

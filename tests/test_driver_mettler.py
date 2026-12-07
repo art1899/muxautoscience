@@ -1084,10 +1084,12 @@ async def test_i2_type_and_capacity_are_split_from_the_right() -> None:
 async def test_a_long_command_list_gets_the_time_limit_per_line() -> None:
     """A list line takes about 15 ms at 9600 baud: the 62 lines of a WXS205SDU [F10] take 0.9 s, the
     194 commands of the whole command set 2.8 s - more than the 2 s of an immediate command [F15].
-    Here in proportion: the list takes two and a half times the limit, each line a fraction of it."""
+    Here in proportion: the list takes two and a half times the limit, each line 15 ms of it - a
+    twentieth, so that lines bunched together by a timer that fires tens of milliseconds late still
+    come well within it."""
     lines = [b'I0 B 0 "I%d"\r\n' % number for number in range(49)] + [b'I0 A 1 "T"\r\n']
-    line = wxs205({b"I0": [[(0.005 * index, text) for index, text in enumerate(lines)]]})
-    device = on(line)
+    line = wxs205({b"I0": [[(0.015 * index, text) for index, text in enumerate(lines)]]})
+    device = on(line, immediate_timeout_s=0.3)
     await device.connect()
     await device.invoke("tare")  # T was the last line of the list
     assert line.sent[-1] == T
@@ -1227,7 +1229,9 @@ async def test_a_dynamic_weight_line_is_not_the_reply_to_a_stable_read() -> None
             b"SI": [now(S_S_100_00_G), [(0.05, b"S S      42.00 g\r\n")]],
         }
     )
-    device = on(line)
+    # SI's answer is late on purpose (after the 100.00 g still on its way), so its limit is far
+    # above that delay: a timer that fires tens of milliseconds late must not decide this test.
+    device = on(line, immediate_timeout_s=1.0)
     await device.connect()
     with pytest.raises(CommunicationError, match="got 'S D     129.07 g', which belongs to another command"):
         await device.invoke("read_weight", {"timeout_s": 1})

@@ -63,6 +63,24 @@ jobs:
       - run: uv pip install --python "$RUNNER_TEMP/lowest/bin/python" --resolution lowest-direct -e '.[dev]'
       - run: '"$RUNNER_TEMP/lowest/bin/python" -m pytest tests -q'
 
+  # Windows ends a timed wait on a tick of its system timer, 15.6 ms apart, so a test that needs a timer
+  # to fire within a few milliseconds fails there now and then. Here every event-loop timer ends on a
+  # 50 ms tick (tests/coarse_timers.py): such a test fails nearly every time, on Linux, before it reaches
+  # Windows. The rule it guards: no test may depend on a timer firing less than 50 ms late.
+  coarse-timers:
+    name: coarse timers (50 ms ticks), Python 3.13
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e '.[dev]'
+      - run: python -m pytest tests -q
+        env:
+          LABMUX_COARSE_TIMERS: "0.05"
+
   console-e2e:
     runs-on: ubuntu-latest
     steps:

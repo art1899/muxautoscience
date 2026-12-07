@@ -25,7 +25,7 @@ pytest.importorskip("sila")
 
 from jsonschema import Draft202012Validator
 
-from conftest import Approver
+from conftest import Approver, backend
 from labmux import CallContext, Lab
 from labmux.config import build_lab, load_config
 from labmux.drivers.sila2_bridge import (
@@ -58,8 +58,8 @@ WITHOUT_CANCEL = [name for name in ALL if name != "CancelController.sila.xml"]
 
 
 @pytest.fixture(scope="module")
-def anyio_backend() -> str:
-    return "asyncio"
+def anyio_backend() -> str | tuple[str, dict[str, Any]]:
+    return backend()  # tests/conftest.py's, at module scope
 
 
 @pytest.fixture(scope="module", autouse=True)

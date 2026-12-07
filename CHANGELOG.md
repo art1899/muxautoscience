@@ -245,6 +245,10 @@ This state was published early, for a demonstration. Left out, and to be done be
   and VISA transports where Windows or macOS behave differently from Linux, and tests that assumed
   Linux. The suite now passes on GitHub's macOS and Windows runners (see "Not done" above for what
   that does not show).
+- Tests that needed a timer to fire within a few milliseconds, and so failed on Windows now and
+  then, wait for what they check instead. `LABMUX_COARSE_TIMERS=0.05` runs the suite with every
+  event-loop timer ending on a 50 ms tick, as Windows ends them on its 15.6 ms one; a CI job does so
+  on every push to main and every pull request (see CONTRIBUTING.md).
 - The declared minimum versions are the ones tested: a CI job installs the lowest versions they
   resolve to (`uv pip install --resolution lowest-direct`) on Python 3.11 and runs the suite.
   Floors raised to what that job showed to work: `jsonschema>=4.25`, `starlette>=0.41.2` (earlier
