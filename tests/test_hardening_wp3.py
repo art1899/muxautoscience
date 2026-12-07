@@ -898,6 +898,7 @@ def test_a_log_that_was_removed_or_cut_is_continued_with_a_note(tmp_path: Path, 
     assert records[-1]["event"] == "four"
 
 
+@OPEN_FILES_CANNOT_BE_REMOVED  # and so a log cannot lose its file while it holds it open
 def test_a_record_is_not_written_into_a_file_that_is_no_longer_the_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

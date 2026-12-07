@@ -676,12 +676,12 @@ async def test_an_unreachable_server_fails_within_the_connect_timeout(pinned: Pa
 
 def write_feature(directory: Path, name: str, text: str) -> Path:
     directory.mkdir(exist_ok=True)
-    (directory / name).write_text(text)
+    (directory / name).write_text(text, encoding="utf-8")
     return directory
 
 
 def shaker(**changes: str) -> str:
-    text = (FEATURES / "ShakerController.sila.xml").read_text()
+    text = (FEATURES / "ShakerController.sila.xml").read_text(encoding="utf-8")
     for old, new in changes.items():
         text = text.replace(old, new)
     return text
@@ -801,12 +801,18 @@ async def test_simulation_validates_and_returns_placeholders_without_a_server(pi
     await dev.stop()
 
 
+#: The metadata file of the documented entry.  The paths inside metadata_files must be absolute, and
+#: on Windows one without a drive is not: there it gets the drive of the test's directory.
+BADGE = "/etc/labmux/secrets/operator-badge"
+
+
 async def test_the_documented_lab_entry_builds_in_simulation(pinned: Path, tmp_path: Path) -> None:
-    doc = (Path(__file__).parent.parent / "docs" / "drivers" / "sila2.md").read_text()
+    doc = (Path(__file__).parent.parent / "docs" / "drivers" / "sila2.md").read_text(encoding="utf-8")
     entry = doc.split("```yaml\n", 1)[1].split("```", 1)[0]
+    entry = entry.replace(BADGE, str(Path(tmp_path.anchor, BADGE)))  # absolute here too (see BADGE)
     entry = entry.replace("/etc/labmux/sila/shaker-features", str(pinned))
     path = tmp_path / "lab.yaml"
-    path.write_text("lab:\n  name: SiLA test lab\n" + entry)
+    path.write_text("lab:\n  name: SiLA test lab\n" + entry, encoding="utf-8")
     registry = Registry()
     if not registry.has("drivers", "sila2.device"):  # until the integrator registers it
         registry.register("drivers", "sila2.device", Sila2Device)
@@ -836,11 +842,12 @@ async def test_relative_paths_are_refused_in_python_and_resolved_in_a_configurat
             options={**options(pinned, 1), "metadata_files": {"SampleStore.LockId": "lock.txt"}},
             simulated=True,
         )
-    doc = (Path(__file__).parent.parent / "docs" / "drivers" / "sila2.md").read_text()
+    doc = (Path(__file__).parent.parent / "docs" / "drivers" / "sila2.md").read_text(encoding="utf-8")
     entry = doc.split("```yaml\n", 1)[1].split("```", 1)[0]
+    entry = entry.replace(BADGE, str(Path(tmp_path.anchor, BADGE)))  # absolute here too (see BADGE)
     entry = entry.replace("/etc/labmux/sila/shaker-features", os.path.relpath(pinned, tmp_path))
     path = tmp_path / "lab.yaml"
-    path.write_text("lab:\n  name: SiLA test lab\n" + entry)
+    path.write_text("lab:\n  name: SiLA test lab\n" + entry, encoding="utf-8")
     registry = Registry()
     if not registry.has("drivers", "sila2.device"):
         registry.register("drivers", "sila2.device", Sila2Device)
@@ -1330,7 +1337,7 @@ async def test_fetch_writes_nothing_unless_every_definition_is_sound(tmp_path: P
 
 
 def store(**changes: str) -> str:
-    text = (FEATURES / "SampleStore.sila.xml").read_text()
+    text = (FEATURES / "SampleStore.sila.xml").read_text(encoding="utf-8")
     for old, new in changes.items():
         assert old in text
         text = text.replace(old, new)

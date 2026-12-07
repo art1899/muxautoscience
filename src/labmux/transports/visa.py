@@ -286,7 +286,8 @@ class _Session:
         #: Why the session is unusable, once a VISA call reported the connection gone.
         self.failure: str | None = None
         #: Why the operation in progress gave up, when the base class's time limit came at the same
-        #: moment as the session's own and won (see ``_settle``); the transport reports this instead.
+        #: moment as the session's own and won (see ``_settle`` and ``resync``); the transport
+        #: reports this instead.
         self.busy: CommandTimeoutError | None = None
         self._calls: queue.SimpleQueue[_Call | None] = queue.SimpleQueue()
         #: The call handed to the worker and not yet returned by it.
@@ -512,6 +513,13 @@ class _Session:
                 self.busy = self._still_busy(what, call)
             raise
         self._check(what)
+
+    def _slow_read(self, what: str, quiet_s: float) -> CommandTimeoutError:
+        return CommandTimeoutError(
+            f"{what}: the read that waits {quiet_s:g} s for VISA resource {self.name} to fall "
+            "silent has not come back yet",
+            hint=_SLOW_HINT,
+        )
 
     def _still_busy(self, what: str, call: _Call) -> CommandTimeoutError:
         return CommandTimeoutError(
@@ -832,11 +840,14 @@ class _Session:
                 async with asyncio.timeout_at(deadline):
                     more = await self._read_once(_CHUNK_SIZE, None, quiet_s, what, quiet=True)
             except TimeoutError:
-                raise CommandTimeoutError(
-                    f"{what}: the read that waits {quiet_s:g} s for VISA resource {self.name} to fall "
-                    "silent has not come back yet",
-                    hint=_SLOW_HINT,
-                ) from None
+                raise self._slow_read(what, quiet_s) from None
+            except asyncio.CancelledError:
+                if self.loop.time() >= deadline:
+                    # This wait's own limit had run out as well, and a late event loop let the base
+                    # class's limit win (as in _settle).  The transport reports this instead (see
+                    # VisaTransport._late_resync_account).
+                    self.busy = self._slow_read(what, quiet_s)
+                raise
             except CommunicationError as exc:
                 if self.failure is not None or self.closed:
                     raise
@@ -1110,7 +1121,18 @@ class VisaTransport(StreamTransport):
         # not empty the instrument's output queue - and calls this before the next write.  Returning
         # tells it that the instrument is back in step, so everything else has to raise.
         session = self._live("resynchronising")
+        session.busy = None
         await session.resync(self.resync_settle_s, _RESYNC_SHARE * self.resync_timeout_s)
+
+    def _late_resync_account(self) -> CommunicationError | None:
+        # The session's share of resync_timeout_s ran out as well (see _Session.resync): its account
+        # of why - a VISA call that has not come back - is the true one, not that the instrument
+        # keeps sending.
+        session = self._session
+        busy = session.busy if session is not None else None
+        if session is not None:
+            session.busy = None
+        return busy
 
     def describe(self) -> dict[str, Any]:
         return {

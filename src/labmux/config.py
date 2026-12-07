@@ -555,7 +555,9 @@ def load_config(source: str | os.PathLike[str] | Mapping[str, Any]) -> tuple[Lab
         except (OSError, RuntimeError) as exc:  # RuntimeError: a home directory that cannot be found
             if isinstance(exc, FileNotFoundError):
                 hint = "Create one with 'labmux init', or pass --config."
-            elif isinstance(exc, IsADirectoryError):
+            elif isinstance(exc, IsADirectoryError) or (
+                isinstance(exc, PermissionError) and os.path.isdir(path)  # Windows says "access denied"
+            ):
                 hint = "Pass the configuration file itself (for example lab.yaml), not its directory."
             else:
                 hint = "Check that the file exists and that the account running labmux can read it."

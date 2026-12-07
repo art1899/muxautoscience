@@ -910,6 +910,26 @@ async def test_the_login_in_the_url_of_an_open_port_is_not_in_a_thread_name_eith
             await transport.close()
 
 
+@pytest.mark.filterwarnings(PYSERIAL_THREAD_CALLS)
+async def test_closing_an_rfc2217_port_ends_pyserials_reader_without_waking_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # pyserial's own reader thread for an rfc2217:// port notices a close only when its read on
+    # the socket returns, and pyserial counts on shutting the socket down to make it return.  On
+    # macOS that wake-up was seen not to come: the read waited out its 5 s socket timeout, close()
+    # gave up on the threads, and they outlived the port.  Here shutting down wakes nothing at all.
+    async with DeviceServer(rfc2217=True) as server:
+        transport = SerialTransport(port=server.url)
+        await transport.open()
+        try:
+            assert await transport.ask("*IDN?") == "re:*IDN?"
+            monkeypatch.setattr(socket.socket, "shutdown", lambda self, how: None)
+        finally:
+            async with asyncio.timeout(3):  # not the 4 s after which close gives up on the threads
+                await transport.close()
+    # ... and the threads fixture finds them gone.
+
+
 # -- the instrument goes away ------------------------------------------------
 
 
@@ -1634,13 +1654,38 @@ async def test_a_failed_open_does_not_show_the_login_in_the_url(scheme: str) -> 
         await transport.open()  # pyserial's own message quotes the URL as it was given
     error = info.value
     assert f"cannot open serial port {scheme}://***@{address}" in error.message
-    assert "Connection refused" in error.message or "[Errno" in error.message  # still says what happened
+    # Still says what happened: on Windows a refused connection is "[WinError 10061] No connection
+    # could be made because the target machine actively refused it" (or 1225, much the same).
+    assert any(words in error.message for words in ("Connection refused", "[Errno", "[WinError"))
     assert "device server" in (error.hint or "")
     shown = [error.message, error.hint or "", str(error), repr(error), *traceback.format_exception(error)]
     assert not [text for text in shown if "hunter2" in text]
     assert error.__cause__ is None  # pyserial's exception would bring the URL along
     assert error.__context__ is None
     assert not transport.is_open
+
+
+async def test_a_windows_error_code_says_what_happened_without_the_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows reports a socket error with a code of its own, not an errno: it is kept, the login is not."""
+
+    def refuse(url: str, **settings: Any) -> Any:
+        raise serial.SerialException(
+            f"Could not open port {url}: [WinError 10061] No connection could be made because the "
+            "target machine actively refused it"
+        )
+
+    monkeypatch.setattr(serial, "serial_for_url", refuse)
+    transport = SerialTransport(port="socket://admin:hunter2@10.0.0.5:4001")
+    with pytest.raises(CommunicationError) as info:
+        await transport.open()
+    assert "cannot open serial port socket://***@10.0.0.5:4001: SerialException: [WinError 10061]" in (
+        info.value.message
+    )
+    assert "device server" in (info.value.hint or "")
+    shown = [info.value.message, info.value.hint or "", *traceback.format_exception(info.value)]
+    assert not [text for text in shown if "hunter2" in text]
 
 
 async def test_a_url_that_pyserial_cannot_read_does_not_show_pieces_of_its_login() -> None:

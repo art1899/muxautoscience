@@ -477,6 +477,16 @@ class StreamTransport(BaseTransport):
             except TimeoutError:
                 return  # a whole settle period without a byte
 
+    def _late_resync_account(self) -> CommunicationError | None:
+        """Why :meth:`_resync` had not finished when ``resync_timeout_s`` ran out, if the transport knows.
+
+        For a transport whose ``_resync`` keeps a shorter time limit of its own, so that its account
+        of what is wrong comes first.  An event loop that wakes up late (on a busy computer) handles
+        both limits in the same pass, and then this class's wins.  What this returns is reported
+        instead, as if ``_resync`` had raised it; ``None`` (the default) leaves the general account.
+        """
+        return None
+
     # -- byte-level API ---------------------------------------------------
 
     def exclusive(self, *, timeout_s: float | None = None) -> contextlib.AbstractAsyncContextManager[None]:
@@ -548,6 +558,14 @@ class StreamTransport(BaseTransport):
             async with asyncio.timeout(self.resync_timeout_s):
                 await self._resync()
         except TimeoutError:
+            account = self._late_resync_account()
+            if account is not None:
+                kind = CommandTimeoutError if isinstance(account, CommandTimeoutError) else CommunicationError
+                raise kind(
+                    f"{_NOT_RESYNCHRONISED}: {account.message}",
+                    hint=account.hint or _CHECK,
+                    details=account.details,
+                ) from None
             raise CommunicationError(
                 f"cannot resynchronise with the instrument: the line did not come to rest within "
                 f"{self.resync_timeout_s:g} s after an exchange was cut short; nothing was sent",

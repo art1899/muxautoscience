@@ -429,6 +429,11 @@ async def test_nothing_is_written_behind_a_blocked_read(sim: str, monkeypatch: p
             await transport.ask("TEMP 60.0", timeout_s=0.05)
         assert "still inside an earlier read" in info.value.message
         blocked.release.set()
+        # This command resynchronises too: it waits for the released read, then for one read that
+        # finds the instrument silent - two VISA reads of 0.05 s, each handed to the worker thread
+        # and back.  The 0.2 s that the settings above leave for that is too little on a slow
+        # computer (it ran out on macOS CI), and what is checked here does not need a tight limit.
+        transport.resync_timeout_s = 5.0
         # The commands that timed out while the session was busy were never sent afterwards.
         assert await transport.ask("TEMP?") == "25.0"
 
@@ -451,6 +456,61 @@ async def test_a_late_event_loop_still_says_that_the_session_is_busy(
         assert "cannot be interrupted" in (info.value.hint or "")
         blocked.release.set()
         assert await transport.ask("TEMP?") == "25.0"  # and the command was not sent afterwards
+
+
+async def test_a_late_event_loop_still_says_why_resynchronising_did_not_finish(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same race on the way to the next command: the session gets 90 % of resync_timeout_s for
+    # resynchronising, so that its account comes first.  An event loop held up past both limits
+    # handles them in the same pass, and the base class's then wins: it said that the instrument
+    # keeps sending, and failed the connection, when the session was waiting for a VISA read.
+    transport = VisaTransport(
+        resource=GPIB, backend=sim, timeout_s=0.5, resync_settle_s=0.05, resync_timeout_s=0.4
+    )
+    async with opened(transport):
+        blocked = BlockedReads(library(sim), monkeypatch)
+        with pytest.raises(CommandTimeoutError):
+            await transport.receive(timeout_s=0.05)
+        with pytest.raises(CommandTimeoutError):
+            await transport.send("TEMP 50.0", timeout_s=0.05)  # cut short: the next one resynchronises
+        asyncio.get_running_loop().call_later(0.3, time.sleep, 0.2)
+        with pytest.raises(CommandTimeoutError) as info:
+            await transport.send("TEMP 60.0")
+        assert info.value.message.startswith("nothing was sent, because the transport could not be resync")
+        assert (
+            f"resynchronising: the VISA session of {GPIB} is still inside an earlier read"
+            in info.value.message
+        )
+        assert "cannot be interrupted" in (info.value.hint or "")
+        blocked.release.set()
+        transport.resync_timeout_s = 5.0  # see test_nothing_is_written_behind_a_blocked_read
+        assert await transport.ask("TEMP?") == "25.0"  # and nothing was sent afterwards
+
+
+async def test_a_late_event_loop_still_says_that_a_resynchronising_read_did_not_come_back(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As above, with the session no longer busy but its read for silence held up in the library.
+    transport = VisaTransport(
+        resource=GPIB, backend=sim, timeout_s=0.5, resync_settle_s=0.05, resync_timeout_s=0.4
+    )
+    async with opened(transport):
+        with pytest.raises(CommandTimeoutError):
+            await transport.ask("HOLD?", timeout_s=0.05)  # cut short: the next one resynchronises
+        blocked = BlockedReads(library(sim), monkeypatch)
+        asyncio.get_running_loop().call_later(0.3, time.sleep, 0.2)
+        with pytest.raises(CommandTimeoutError) as info:
+            await transport.send("TEMP 60.0")
+        assert info.value.message.startswith("nothing was sent, because the transport could not be resync")
+        assert (
+            f"the read that waits 0.05 s for VISA resource {GPIB} to fall silent has not"
+            in info.value.message
+        )
+        assert "raise resync_timeout_s" in (info.value.hint or "")
+        blocked.release.set()
+        transport.resync_timeout_s = 5.0  # see test_nothing_is_written_behind_a_blocked_read
+        assert await transport.ask("TEMP?") == "25.0"  # and nothing was sent afterwards
 
 
 async def test_instrument_that_keeps_talking_is_reported(sim: str) -> None:

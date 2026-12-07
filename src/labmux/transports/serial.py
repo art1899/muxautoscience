@@ -23,6 +23,8 @@ pyserial's URL handlers differ in what they can do, and two of them need
 their own treatment (see ``_Kind``): ``rfc2217://`` cannot be opened with a
 write timeout, and ``socket://`` can neither say how many bytes wait nor
 interrupt a read, so its reader waits with ``select`` and takes what there is.
+``rfc2217://`` also has a reader thread of pyserial's own, which closing has to
+end too: see ``_ShortReads``.
 
 Throwing old input away (``_discard_input``: before every ``ask``/``query``,
 and again and again while the base class waits for the line to fall silent
@@ -151,6 +153,77 @@ class _Kind:
         return cls(write_timeout=scheme != "rfc2217", selected=scheme == "socket")
 
 
+class _ShortReads:
+    """The socket of an ``rfc2217://`` port, as pyserial uses it: no read on it waits longer than ``_POLL_S``.
+
+    pyserial's ``rfc2217://`` port has a reader thread of its own, which ends
+    when the port is closed - but notices only when its read on the socket
+    returns.  pyserial's close counts on shutting the socket down to make that
+    read return, and then waits up to 7 s for the thread.  That wake-up does
+    not always come: on macOS CI the thread was seen to end only when its read
+    ran into the socket's own 5 s timeout, with close() waiting behind it and
+    both threads outliving the port.  A read that gives up every ``_POLL_S`` lets
+    the thread notice the close within that time whatever the system does.
+    Everything else - writing, with its 5 s timeout, shutting down, closing -
+    goes to the socket as it is.
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.socket = sock
+
+    def recv(self, size: int) -> bytes:
+        try:
+            if hasattr(select, "poll"):  # not select() where it can: that takes no descriptor above 1023
+                poller = select.poll()
+                poller.register(self.socket, select.POLLIN)
+                readable = bool(poller.poll(_POLL_S * 1000))
+            else:
+                readable = bool(select.select([self.socket], [], [], _POLL_S)[0])
+        except (OSError, ValueError) as exc:  # closed meanwhile: it cannot be waited on any more
+            raise OSError(errno.EBADF, "the socket is closed") from exc
+        if not readable:
+            raise TimeoutError("nothing has come yet")  # pyserial looks up, and reads again
+        return self.socket.recv(size)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.socket, name)
+
+
+def _rfc2217_port_class(base: Any) -> Any:
+    """pyserial's ``rfc2217://`` port class ``base``, with the socket wrapped the moment pyserial makes it."""
+
+    class _Rfc2217Port(base):  # type: ignore[misc]
+        @property
+        def _socket(self) -> Any:
+            return self.__dict__.get("_short_reads")
+
+        @_socket.setter
+        def _socket(self, sock: Any) -> None:
+            self.__dict__["_short_reads"] = _ShortReads(sock) if isinstance(sock, socket.socket) else sock
+
+    return _Rfc2217Port
+
+
+#: Made once, when the first ``rfc2217://`` port is (pyserial is imported only then).
+_rfc2217_port: Any = None
+
+
+def _with_short_reads(serial_port: Any) -> Any:
+    """``serial_port`` with :class:`_ShortReads` for its reader thread, if it is pyserial's ``rfc2217://`` port.
+
+    Done before the port is opened, so that the reader thread never waits on
+    the bare socket.  Any other port (and anything that stands in for
+    pyserial) is left as it is.
+    """
+    global _rfc2217_port
+    rfc2217: Any = sys.modules.get("serial.rfc2217")
+    if rfc2217 is not None and type(serial_port) is rfc2217.Serial:
+        if _rfc2217_port is None:
+            _rfc2217_port = _rfc2217_port_class(rfc2217.Serial)
+        serial_port.__class__ = _rfc2217_port
+    return serial_port
+
+
 #: In a URL, what stands between ``://`` and the last ``@``: a login.
 _LOGIN = re.compile(r"(?<=://).*@", re.DOTALL)
 
@@ -179,6 +252,27 @@ def _errno_of(exc: BaseException) -> int | None:
     return int(found.group(1)) if found else None
 
 
+def _windows_error_of(exc: BaseException) -> int | None:
+    """The Windows error code of ``exc`` (``[WinError 10061]``), which Windows reports instead of an errno."""
+    number = getattr(exc, "winerror", None)
+    if isinstance(number, int):
+        return number
+    found = re.search(r"\[WinError (\d+)\]", str(exc))
+    return int(found.group(1)) if found else None
+
+
+def _windows_meaning(number: int) -> str:
+    """What Windows says error ``number`` means, in its own words."""
+    if sys.platform == "win32":
+        import ctypes
+
+        try:
+            return ctypes.FormatError(number).strip() or "unknown error"
+        except (ValueError, OverflowError, OSError):
+            pass
+    return "unknown error"
+
+
 def _ports_found() -> str:
     try:
         from serial.tools import list_ports
@@ -197,11 +291,14 @@ def _said(exc: BaseException, port: str) -> str:
     Not in its own words when the port has a login.  pyserial quotes the port
     in what it raises, and pieces of a port that it could not make sense of;
     no cleaning of such a text is sure to find them all.  The system's error
-    number, where there is one, says what happened.
+    number (on Windows its error code), where there is one, says what happened.
     """
     name = type(exc).__name__
     if not _has_login(port):
         return f"{name}: {exc}"
+    windows = _windows_error_of(exc)  # a socket error on Windows has a code of its own
+    if windows is not None:
+        return f"{name}: [WinError {windows}] {_windows_meaning(windows)}"
     number = _errno_of(exc)
     if number is None:
         return f"{name} (what it says is left out, because it may repeat the login written in the port)"
@@ -565,6 +662,8 @@ class _Port:
             # pyserial 3.5 leaves the socket of a device server open when the connection was reset:
             # its close() gives up after the shutdown that fails then.  Closing it again is harmless.
             leftover = getattr(serial_port, "_socket", None)
+            if isinstance(leftover, _ShortReads):
+                leftover = leftover.socket
             with contextlib.suppress(Exception):
                 serial_port.close()
             if isinstance(leftover, socket.socket):
@@ -806,7 +905,7 @@ class SerialTransport(StreamTransport):
             options["exclusive"] = self.exclusive_access
         failure: Exception
         try:
-            serial_port = serial.serial_for_url(self.port, **options)
+            serial_port = _with_short_reads(serial.serial_for_url(self.port, **options))
             if self.dtr is not None:
                 serial_port.dtr = self.dtr
             if self.rts is not None:

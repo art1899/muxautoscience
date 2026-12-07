@@ -490,13 +490,16 @@ class _FileDriver(_SiteHeater):
 
 
 def test_a_relative_path_in_a_driver_option_is_taken_from_the_configuration_file(tmp_path: Path) -> None:
+    # Absolute on this platform: /srv/features, or on Windows C:\srv\features - there a path needs a
+    # drive to be absolute, and one without is taken on the drive of the configuration file.
+    absolute = Path(tmp_path.anchor, "srv", "features")
     config = {
         "devices": {
             "h_1": {
                 "driver": "test.files",
                 "options": {"features_dir": "features", "ca_file": "certs/ca.pem", "label": "./x"},
             },
-            "h_2": {"driver": "test.files", "options": {"features_dir": "/srv/features"}},
+            "h_2": {"driver": "test.files", "options": {"features_dir": str(absolute)}},
         }
     }
     lab = build_lab(config, base_dir=tmp_path, registry=_registry(test__files=_FileDriver))
@@ -505,7 +508,7 @@ def test_a_relative_path_in_a_driver_option_is_taken_from_the_configuration_file
     assert one.ca_file == tmp_path / "certs" / "ca.pem"
     assert one.label == "./x"  # not declared as a path: left alone
     two: Any = lab.device("h_2").options
-    assert two.features_dir == Path("/srv/features") and two.ca_file is None
+    assert two.features_dir == absolute and two.ca_file is None
 
 
 class _NeedsPyserial(BaseTransport):

@@ -190,6 +190,14 @@ async def eventually(condition: Callable[[], object], within_s: float = 5.0) -> 
             await asyncio.sleep(0.001)
 
 
+def kept_alive() -> bool:
+    """Whether connections are kept between requests: not under Windows' proactor event loop.
+
+    There httpx2 cannot see what arrives on an idle connection, so every request opens its own.
+    """
+    return http_module._idle_data_visible(asyncio.get_running_loop())
+
+
 @contextlib.asynccontextmanager
 async def opened(transport: BaseHttpTransport) -> AsyncIterator[Any]:
     await transport.open()
@@ -276,7 +284,8 @@ async def test_a_reply_split_across_many_packets_is_put_together() -> None:
     async with Server({"/curve": chunked}) as server, opened(HttpTransport(base_url=server.url)) as transport:
         assert (await transport.get("/curve")).json() == {"curve": list(range(2000))}
         assert (await transport.get("/curve")).content == payload
-    assert server.connections == 2  # the probe at open, then one kept alive for both requests
+    # The probe at open, then one kept alive for both requests (or one each, see kept_alive).
+    assert server.connections == (2 if kept_alive() else 3)
 
 
 # -- time limits, late replies and cancellation --------------------------------------
@@ -426,7 +435,9 @@ async def test_the_server_hanging_up_in_the_middle_of_the_body_is_a_communicatio
 async def test_the_server_going_away_between_requests_is_noticed_on_the_next_one() -> None:
     server = Server({"/ok": answer(200, "ok")})
     await server.__aenter__()
-    transport = HttpTransport(base_url=server.url, timeout_s=2)
+    # Longer than Windows takes to report a refused connection on 127.0.0.1 (about 2 s, as it
+    # tries again first): within it the next request has to be told why, not that it timed out.
+    transport = HttpTransport(base_url=server.url, timeout_s=10)
     try:
         await transport.open()
         await transport.get("/ok")
@@ -1183,9 +1194,12 @@ async def test_a_second_response_on_the_connection_is_never_the_answer_to_the_ne
         assert (await transport.get("/fresh")).json() == {"answer": "fresh"}
         assert (await transport.get("/fresh")).json() == {"answer": "fresh"}
         connections = [request.connection for request in server.requests]
-        assert connections[1] == connections[0]  # "/twice" went out on the kept connection ...
-        assert connections[2] != connections[1]  # ... which was given up with what it held;
-        assert connections[3] == connections[2]  # connections are kept again afterwards.
+        if kept_alive():
+            assert connections[1] == connections[0]  # "/twice" went out on the kept connection ...
+            assert connections[2] != connections[1]  # ... which was given up with what it held;
+            assert connections[3] == connections[2]  # connections are kept again afterwards.
+        else:
+            assert len(set(connections)) == 4  # every request on a connection of its own
 
 
 async def test_without_keep_alive_whatever_follows_a_response_is_ignored() -> None:
@@ -1205,21 +1219,42 @@ async def test_a_reply_nobody_asked_for_that_arrives_between_two_requests_is_not
         writer.write(FIRST)
         await writer.drain()
         await go.wait()
-        writer.write(STALE)
-        await writer.drain()
-        stale_sent.set()
+        try:
+            writer.write(STALE)
+            await writer.drain()  # fails where the client has closed the connection already
+        finally:
+            stale_sent.set()
 
     routes = {"/first": answer_and_later_more, "/fresh": answer(200, {"answer": "fresh"})}
     async with Server(routes) as server, opened(HttpTransport(base_url=server.url)) as transport:
         assert (await transport.get("/first")).json() == {"answer": "first"}
         go.set()
         await stale_sent.wait()
-        (kept,) = transport._pool._pool.connections  # the idle connection, inside httpx2
-        await eventually(lambda: kept._connection._network_stream.get_extra_info("is_readable"))
-        # httpx2 does not reuse an idle connection on which something has arrived; this transport
-        # relies on that for everything that comes after a response has been read to its end.
+        if kept_alive():
+            (kept,) = transport._pool._pool.connections  # the idle connection, inside httpx2
+            await eventually(lambda: kept._connection._network_stream.get_extra_info("is_readable"))
+            # httpx2 does not reuse an idle connection on which something has arrived; this transport
+            # relies on that for everything that comes after a response has been read to its end.
+        else:
+            # Where that cannot be seen, no connection is kept to receive it.
+            assert not transport._pool._pool.connections
         assert (await transport.get("/fresh")).json() == {"answer": "fresh"}
         assert server.requests[1].connection != server.requests[0].connection
+
+
+async def test_where_data_on_an_idle_connection_cannot_be_seen_no_connection_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As under Windows' proactor event loop: every request opens its own connection."""
+    monkeypatch.setattr(http_module, "_idle_data_visible", lambda loop: False)
+    async with Server(TWICE) as server, opened(HttpTransport(base_url=server.url)) as transport:
+        assert (await transport.get("/fresh")).json() == {"answer": "fresh"}
+        assert not transport._pool._pool.connections  # inside httpx2
+        assert (await transport.get("/fresh")).json() == {"answer": "fresh"}
+        with pytest.raises(CommunicationError, match="more data after its response"):
+            await transport.get("/twice")  # what came with the response is still noticed
+        assert (await transport.get("/fresh")).json() == {"answer": "fresh"}
+    assert len({request.connection for request in server.requests}) == 4
 
 
 async def test_blank_lines_after_a_response_cost_only_the_connection() -> None:
@@ -1489,7 +1524,8 @@ async def test_an_international_host_name_is_not_taken_for_another_server(
         async with opened(transport):
             assert (await transport.get("/ok")).json() == "ok"
             assert (await transport.get(f"http://ger\u00e4t.lab.example:{server.port}/ok")).json() == "ok"
-        assert asked == ["xn--gert-noa.lab.example", "xn--gert-noa.lab.example"]  # the probe, one connection
+        # The probe, then one connection (or one per request, see kept_alive).
+        assert asked == ["xn--gert-noa.lab.example"] * (2 if kept_alive() else 3)
         assert server.requests[0].headers["host"] == f"xn--gert-noa.lab.example:{server.port}"
 
 

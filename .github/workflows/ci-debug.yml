@@ -28,8 +28,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The same options for every run; e2e tests are not matched by the file patterns below and the
-  # browser tests are deselected anyway without -m e2e.
+  # The same options for every run.  The browser tests (tests/e2e) are not matched by the Windows
+  # file patterns below, and they skip themselves where Playwright is not installed, as here.
   PYTEST_DEBUG_OPTIONS: >-
     -v -rA --maxfail=1000 --durations=30
     -o faulthandler_timeout=120

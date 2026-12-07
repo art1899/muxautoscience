@@ -546,6 +546,9 @@ async def test_homing_cannot_be_stopped_and_stop_says_so(protocols: Path) -> Non
 
 async def test_an_open_door_is_waited_out_and_never_resumed_by_labmux(protocols: Path) -> None:
     device, emulator = await connected_robot(protocols, upload=("door.py",))
+    # Open for 0.2 s: long enough to be seen open between two polls even where timers tick
+    # every 15.6 ms (Windows), which is 15.6 emulated seconds at this time scale.
+    emulator.door_s = 200.0
     task = asyncio.ensure_future(device.invoke("start_program", {"program_name": "door.py"}))
     await until(lambda: emulator.door_open)
     assert await device.read("door_open") is True
@@ -797,8 +800,19 @@ async def test_timed_shaking_stops_at_the_end_and_when_cancelled() -> None:
     await hs.invoke("lock_plate")
     await hs.invoke("start_shaking", {"speed_rpm": 800, "duration_s": 5})
     assert emulator.module("heaterShakerModuleType")["_speed"] == 0
+    # Cancelled while it waits out the time, which is what run_for's 'then' is for.  The module
+    # already shakes while the reply to the start is on its way; a cancellation that lands then
+    # (as it can where timers tick every 15.6 ms) is the lab's to end with stop(), not run_for's.
+    waiting = asyncio.Event()
+    clock = hs._sleep
+
+    async def sleep(seconds: float) -> None:
+        waiting.set()
+        await clock(seconds)
+
+    hs._sleep = sleep  # type: ignore[method-assign]
     task = asyncio.ensure_future(hs.invoke("start_shaking", {"speed_rpm": 800, "duration_s": 100_000}))
-    await until(lambda: emulator.module("heaterShakerModuleType")["_speed"] == 800)
+    await until(lambda: emulator.module("heaterShakerModuleType")["_speed"] == 800 and waiting.is_set())
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -969,11 +983,14 @@ async def test_module_stop_also_ends_commands_still_queued_on_the_robot() -> Non
     # Stateless commands run one after another: a setpoint or a shake can wait behind a homing move
     # while the module still reads idle. stop() must not return before it is switched off for good.
     emulator = OpentronsEmulator(time_scale=SCALE)
-    emulator.home_s = 30.0
+    # Half a second, so that the commands behind it are still queued while the test looks, on a
+    # slow computer too (the drivers are told to wait that long for a command).
+    emulator.home_s = 500.0
     transport = EmulatedHttpTransport(emulator)
-    ot = OpentronsRobot("ot", transport=transport, options={"time_scale": SCALE})
-    tm = OpentronsTemperatureModule("tm", transport=transport, options={"time_scale": SCALE})
-    hs = OpentronsHeaterShaker("hs", transport=transport, options={"time_scale": SCALE})
+    options = {"time_scale": SCALE, "command_wait_s": 1000.0}
+    ot = OpentronsRobot("ot", transport=transport, options=options)
+    tm = OpentronsTemperatureModule("tm", transport=transport, options=options)
+    hs = OpentronsHeaterShaker("hs", transport=transport, options=options)
     for device in (ot, tm, hs):
         await device.connect()
     await hs.invoke("lock_plate")
@@ -983,7 +1000,9 @@ async def test_module_stop_also_ends_commands_still_queued_on_the_robot() -> Non
         asyncio.ensure_future(tm.invoke("set_temperature", {"temperature_c": 80})),
         asyncio.ensure_future(hs.invoke("start_shaking", {"speed_rpm": 1500})),
     ]
-    await until(lambda: len(emulator.commands) >= 3)
+    # Both on the robot before their callers give up (each first asks the robot a few things).
+    posted = {"temperatureModule/setTargetTemperature", "heaterShaker/setAndWaitForShakeSpeed"}
+    await until(lambda: posted <= {c["commandType"] for c in emulator.commands})
     for task in queued:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

@@ -616,7 +616,9 @@ async def test_serve_with_mcp_on_a_free_port(demo: Path) -> None:
     state = demo.parent / ".labmux"
     async with serving("serve", "--port", "0", "--mcp") as (info, out, err):
         file = state / "console.json"
-        assert stat.S_IMODE(file.stat().st_mode) == 0o600
+        # Windows has no such modes: the file gets the permissions of its directory (labmux.safety.lock).
+        posix = os.name == "posix"
+        assert not posix or stat.S_IMODE(file.stat().st_mode) == 0o600
         assert set(info) >= {"url", "token", "pid", "started_at"} and info["pid"] == os.getpid()
         url, token = info["url"], info["token"]
         said = err.getvalue()
@@ -627,7 +629,7 @@ async def test_serve_with_mcp_on_a_free_port(demo: Path) -> None:
         assert f"MCP endpoint: {url}/mcp" in said and "mcp-client-token" in said
         client_file = state / "mcp-client-token"
         client = client_file.read_text().strip()
-        assert stat.S_IMODE(client_file.stat().st_mode) == 0o600
+        assert not posix or stat.S_IMODE(client_file.stat().st_mode) == 0o600
         assert client not in said
         status, session = await http("GET", f"{url}/api/session", token=token)
         assert status == 200 and session["lab"]["name"] == "Demo bench"
@@ -1097,7 +1099,7 @@ def test_spec_export_is_deterministic_and_every_schema_is_valid(
     index = json.loads((here / "a/index.json").read_text())
     assert index["spec_version"] == labmux.SPEC_VERSION
     assert len(index["capabilities"]) == 32
-    assert sorted(str(p) for p in first) == sorted(index["documents"])
+    assert sorted(p.as_posix() for p in first) == sorted(index["documents"])  # '/' on every platform
     code, out, _ = run(capsys, "spec", "--json")
     docs = json.loads(out)
     assert set(docs) == set(index["documents"])
