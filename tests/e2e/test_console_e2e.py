@@ -26,7 +26,7 @@ import itertools
 import json
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -69,7 +69,16 @@ TABLET = {"width": 820, "height": 1180}
 MODEL = CallContext(actor="model:claude", source="mcp", session_id="mcp-session-1")
 
 #: What the page may fetch: its own files and its API, nothing else.
-PAGE_FILES = {"/", "/index.html", "/app.js", "/dom.js", "/sse.js", "/app.css", "/favicon.svg"}
+PAGE_FILES = {
+    "/",
+    "/index.html",
+    "/app.js",
+    "/dom.js",
+    "/markdown.js",
+    "/sse.js",
+    "/app.css",
+    "/favicon.svg",
+}
 
 HOSTILE_IMG = '<img src=x onerror="window.__pwned=1">'
 HOSTILE_SCRIPT = "<script>window.__pwned=2</script>"
@@ -352,6 +361,51 @@ def unlock_script() -> ScriptedBackend:
     return ScriptedBackend([call("execute_command", device_id="cf_1", command="unlock_lid"), reply])
 
 
+APPROVED = f"Approved by {OPERATOR} via console"
+#: What a card says under its buttons when the page does not count a press on Approve because the
+#: button has just appeared or moved on the screen (APPROVE_SETTLE_MS in app.js).
+MOVED = "just appeared or moved"
+#: What it says when the lab took the decision but had not confirmed it when the page asked (202).
+HANDED_OVER = "has not confirmed it yet"
+
+
+async def press_approve(card: Any, press: Callable[[], Awaitable[None]], *, attempts: int = 10) -> None:
+    """Press Approve on ``card`` with ``press`` (a click, a key) until the card says it is approved.
+
+    The page does not count a press on an Approve button that has just appeared or moved on the
+    screen; it says so under the buttons.  Anything that moves the card between the moment a test
+    sees Approve available and its press (a scroll, a late layout, a notice, a scroll that the
+    press itself causes) makes the page refuse that press, and a test that pressed only once
+    then waited for an approval that could not come.  That refusal, and only that one, is waited
+    out (until Approve is available again) and the same press is made again.  Any other answer
+    fails the test: a refusal for another reason (a check not ticked, a different request) at
+    once, a press that leads to no decision after ten seconds.  A press that the page takes
+    empties that line before anything else, so the line still saying "moved" after the press
+    means that this press was refused too.
+    """
+    approve = card.get_by_role("button", name="Approve")
+    said = ""
+    for _ in range(attempts):
+        await expect(approve).to_have_attribute("aria-disabled", "false", timeout=5000)
+        await press()
+        deadline = time.monotonic() + 10
+        while True:
+            shown, said = await card.evaluate(
+                "card => [card.textContent, (card.querySelector('.card-error') || {}).textContent || '']"
+            )
+            if APPROVED in shown:
+                return
+            if MOVED in said:
+                break  # refused because it had just moved: it comes to rest, then the same press again
+            if said and HANDED_OVER not in said:
+                raise AssertionError(f"Approve was refused: {said!r}")
+            assert time.monotonic() < deadline, (
+                f"no decision after pressing Approve; the card shows: {shown!r}"
+            )
+            await asyncio.sleep(0.05)
+    raise AssertionError(f"Approve was refused {attempts} times as just appeared or moved: {said!r}")
+
+
 # -- signing in ----------------------------------------------------------------------------------
 
 
@@ -440,23 +494,32 @@ async def test_a_chat_turn_waits_for_the_card_and_approving_needs_every_check() 
         await expect(card).to_contain_text("community (not verified)")
         await expect(page).to_have_title("(1) labmux - Bench 3")
 
-        # The chat says where the decision is, and takes the operator there.
-        waiting = page.get_by_role("button", name="Waiting for your approval above - show the request")
+        # The chat says where the decision is (the card under the tool call), and takes the operator there.
+        waiting = page.get_by_role("button", name="Waiting for your approval below - show the request")
         await waiting.click()
         deny = card.get_by_role("button", name="Deny")
         approve = card.get_by_role("button", name="Approve")
         await expect(deny).to_be_focused()
 
         await expect(approve).to_have_attribute("aria-disabled", "true")
-        await approve.click(force=True)  # aria-disabled: it can be pressed, and says why it does nothing
-        await expect(card.locator(".card-error")).to_contain_text("every check is ticked")
+        # aria-disabled: it can be pressed, and says why it does nothing.  A forced click does not
+        # wait for the button to stand still, and the conversation may still be moving after the
+        # jump to the card: a click aimed before that lands beside the button, and the line under
+        # the buttons stays empty.  Only then is it made again; whatever the line says must be this.
+        error = card.locator(".card-error")
+        for _ in range(5):
+            await approve.click(force=True)
+            with contextlib.suppress(AssertionError):
+                await expect(error).not_to_be_empty(timeout=1000)
+                break
+        await expect(error).to_contain_text("every check is ticked")
         assert b.lab.device("cf_1").locked is True  # type: ignore[attr-defined]
         await card.get_by_label("The rotor has stopped").check()
         await expect(approve).to_have_attribute("aria-disabled", "true")
         await card.get_by_label("Nobody is reaching into the chamber").check()
         await expect(approve).to_have_attribute("aria-disabled", "false")
-        await approve.click()
-        await expect(card).to_contain_text(f"Approved by {OPERATOR} via console")
+        await press_approve(card, approve.click)
+        await expect(card).to_contain_text(APPROVED)
         await expect(page.locator(".transcript")).to_contain_text("The lid is unlocked.")
         assert b.lab.device("cf_1").locked is False  # type: ignore[attr-defined]
         await expect(page.locator(".tool-state").first).to_have_text("ok")
@@ -526,10 +589,16 @@ async def test_a_high_risk_protocol_shows_its_plan_and_waits_before_approve() ->
         await expect(card.get_by_role("button", name="Deny")).to_be_focused()
         await page.keyboard.press("Tab")
         await expect(approve).to_be_focused()
-        # If jumping to the card scrolled the page, Approve rests for a moment (see the test of that).
-        await expect(approve).to_have_attribute("aria-disabled", "false")
-        await page.keyboard.press("Enter")
-        await expect(card).to_contain_text(f"Approved by {OPERATOR} via console")
+
+        # Jumping to the card scrolls the tray to the card's top and Tab scrolls it back to Approve:
+        # the button rests for a moment after each (see the test of that), and a scroll the page
+        # has not yet noticed when Enter comes makes it refuse that Enter.  Enter again, on Approve.
+        async def enter() -> None:
+            await expect(approve).to_be_focused()
+            await page.keyboard.press("Enter")
+
+        await press_approve(card, enter)
+        await expect(card).to_contain_text(APPROVED)
         result = await settle_task(request)
         assert result.data["kind"] == "protocol"
 
@@ -707,6 +776,7 @@ async def test_a_job_s_progress_is_followed_live_and_it_can_be_cancelled() -> No
                 MODEL,
             )
         )
+        await page.get_by_role("tab", name="Activity").click()  # the Lab panel's jobs
         job = page.locator("li.job.active", has_text="run_program")
         await expect(job).to_be_visible()
         progress = job.locator("progress")
@@ -875,6 +945,76 @@ async def test_hostile_text_stays_text_everywhere() -> None:
         assert counts == {"img": 0, "script": 1, "links": 1, "skip": 1, "handlers": 0}, counts
         await page.wait_for_timeout(300)
         assert not [url for url in b.requests if urlsplit(url).path in ("/x", "/click")]
+
+
+async def test_a_reply_in_markdown_is_drawn_as_elements_and_nothing_in_it_runs() -> None:
+    """The model's Markdown becomes elements the page builds itself; markup, odd links and very
+    long or unclosed input stay text, do nothing and do not push the page sideways."""
+    nested = "\n".join("  " * level + f"- level {level}" for level in range(10))
+    rows = "".join(f"| A{n} | {n / 7:.3f} | `well_{n}` |\n" for n in range(400))
+    reply = (
+        "## Readings\n\n**bold** and *italic* and `code`.\n\n"
+        "| Well | A450 | Id |\n|---|---:|---|\n" + rows + "\n"
+        f"{HOSTILE_SCRIPT} {HOSTILE_IMG}\n\n"
+        "[docs](https://example.org/docs) [bad](javascript:window.__pwned=5) "
+        "[data](data:text/html,x) [creds](https://user:pw@example.org/)\n\n"
+        f"{nested}\n\n" + "x" * 10_000 + "\n\n" + "**a " * 3000 + "\n\n```\nnever closed <b>x</b>\n"
+    )
+    async with bench(backends=[ScriptedBackend([reply])]) as b:
+        page = b.page
+        composer = page.get_by_label("Message to the model")
+        await composer.fill("Show me the readings.")
+        await composer.press("Enter")
+        await expect(page.locator(".turn-end")).to_have_count(1)
+        answer = page.locator(".msg-model .md").last
+        await expect(answer.locator("strong").first).to_have_text("bold")
+        await expect(answer.locator("table tbody tr")).to_have_count(400)
+        await expect(answer.locator("pre").last).to_contain_text("never closed <b>x</b>")
+        await expect(answer).to_contain_text(HOSTILE_SCRIPT)
+        links = await answer.locator("a").evaluate_all(
+            "(links) => links.map((a) => [a.getAttribute('href'), a.getAttribute('rel')])"
+        )
+        assert links == [["https://example.org/docs", "noopener noreferrer nofollow"]], links
+        found = await page.evaluate(
+            """() => ({
+                markup: document.querySelectorAll("#chat-body img, #chat-body script, #chat-body iframe").length,
+                handlers: [...document.querySelectorAll("#chat-body *")].filter(
+                    (el) => [...el.attributes].some((a) => a.name.startsWith("on"))).length,
+                page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                chat: document.querySelector("#chat-body").scrollWidth - document.querySelector("#chat-body").clientWidth,
+            })"""
+        )
+        assert found == {"markup": 0, "handlers": 0, "page": 0, "chat": 0}, found
+        # A reply is drawn again while it streams: a long line of marks that never close must not
+        # take long to draw (the emergency stop is on the same page).
+        took = await page.evaluate(
+            """async (text) => {
+                const { renderMarkdown } = await import("/markdown.js");
+                const start = performance.now();
+                renderMarkdown(text);
+                return performance.now() - start;
+            }""",
+            "**a _b [c](d " * 6000,
+        )
+        assert took < 300, took
+
+
+async def test_a_quick_turn_does_not_leave_the_chat_working() -> None:
+    """A turn can end before the page hears back from sending the message: it must still end."""
+    backend = ScriptedBackend(
+        [[call("list_devices"), call("describe_device", device_id="nope")], "One.", "Two.", "Three."]
+    )
+    async with bench(backends=[backend]) as b:
+        page = b.page
+        composer = page.get_by_label("Message to the model")
+        for turn, text in enumerate(("First.", "Second.", "Third."), 1):
+            await composer.fill(text)
+            await composer.press("Enter")
+            await expect(page.locator(".turn-end")).to_have_count(turn)
+            await page.wait_for_timeout(300)
+            await expect(page.get_by_role("button", name="Stop the model")).to_be_hidden()
+            await expect(page.get_by_role("button", name="Send")).to_be_visible()
+            await expect(page.locator("#chat-list .busy")).to_have_count(0)
 
 
 async def test_every_control_is_reachable_by_tab_and_labelled_and_headings_are_in_order() -> None:
@@ -1161,15 +1301,18 @@ async def test_requests_that_cannot_be_loaded_are_not_reported_as_nothing_waitin
 async def test_a_press_meant_for_one_request_cannot_land_on_another_that_slid_under_it() -> None:
     """A requester can time what moves the page; Approve counts only once its button has come to rest.
 
-    Three requests of the same shape.  The first is withdrawn by its requester,
-    so its card leaves and the others move up by exactly one card: the pointer
-    that rested on the second request's Approve is now on the third's.
+    Three requests of the same shape, from MCP sessions: their cards wait in the tray docked
+    above the message box.  The last is withdrawn by its requester, so its card leaves; the
+    tray keeps its bottom edge where it is and shrinks from the top, so the others move down
+    by exactly one card: the pointer that rested on the second request's Approve is now on the
+    first's.
     """
     lab = new_lab()
     lab.add_device(ToyCentrifuge("cf_2", name="Centrifuge"))
     lab.add_device(ToyCentrifuge("cf_3", name="Centrifuge"))
-    # Tall enough that nothing scrolls: scroll anchoring would hide the effect.
-    async with bench(lab, viewport={"width": 1280, "height": 2600}) as b:
+    # Tall enough that nothing scrolls, the tray included (it scrolls past about half the window):
+    # scroll anchoring would hide the effect.
+    async with bench(lab, viewport={"width": 1280, "height": 4000}) as b:
         page = b.page
         cards = page.locator("article.card")
         jobs = []
@@ -1181,30 +1324,31 @@ async def test_a_press_meant_for_one_request_cannot_land_on_another_that_slid_un
             )
             jobs.append(asked.data["job_id"])
             await expect(cards).to_have_count(number)
+        await expect(page.locator("#approval-cards article.card")).to_have_count(3)  # all three in the tray
         second = cards.nth(1).get_by_role("button", name="Approve")
         await expect(second).to_have_attribute("aria-disabled", "false")
         box = await second.bounding_box()
         assert box is not None
         x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
         await page.mouse.move(x, y)
-        # The first card leaves: here at once (the page does it six seconds after a request
+        # The last card leaves: here at once (the page does it six seconds after a request
         # was withdrawn - a moment its requester chooses).
-        await cards.first.evaluate("card => card.remove()")
-        third = page.locator("article.card", has_text="cf_3").get_by_role("button", name="Approve")
-        moved = await third.bounding_box()
-        assert moved is not None and abs(moved["y"] - box["y"]) < 2  # the third's button is under the pointer
+        await cards.last.evaluate("card => card.remove()")
+        first = page.locator("article.card", has_text="cf_1").get_by_role("button", name="Approve")
+        moved = await first.bounding_box()
+        assert moved is not None and abs(moved["y"] - box["y"]) < 2  # the first's button is under the pointer
         await page.mouse.click(x, y)
-        await expect(page.locator("article.card", has_text="cf_3").locator(".card-error")).to_contain_text(
+        await expect(page.locator("article.card", has_text="cf_1").locator(".card-error")).to_contain_text(
             "just appeared or moved"
         )
         await page.wait_for_timeout(300)
-        assert [b.lab.device(d).pulses for d in ("cf_2", "cf_3")] == [0, 0]  # type: ignore[attr-defined]
+        assert [b.lab.device(d).pulses for d in ("cf_1", "cf_2")] == [0, 0]  # type: ignore[attr-defined]
         assert all(not b.lab.jobs.get(job).finished for job in jobs)
         # Once it has come to rest, the same press does what it says.
-        await expect(third).to_have_attribute("aria-disabled", "false")
-        await third.click()
-        await until(lambda: b.lab.device("cf_3").pulses == 1)  # type: ignore[attr-defined]
-        for device_id in ("cf_1", "cf_2"):
+        await expect(first).to_have_attribute("aria-disabled", "false")
+        await first.click()
+        await until(lambda: b.lab.device("cf_1").pulses == 1)  # type: ignore[attr-defined]
+        for device_id in ("cf_2", "cf_3"):
             await b.lab.cancel(next(job for job in jobs if b.lab.jobs.get(job).device_id == device_id))
 
 
@@ -1215,7 +1359,7 @@ def test_the_page_uses_no_markup_injection_or_inline_code() -> None:
     static = files("labmux.web").joinpath("static")
     sources = {
         name: static.joinpath(name).read_text(encoding="utf-8")
-        for name in ("app.js", "dom.js", "sse.js", "index.html")
+        for name in ("app.js", "dom.js", "markdown.js", "sse.js", "index.html")
     }
     for name, source in sources.items():
         assert source.isascii(), name
@@ -1233,7 +1377,7 @@ def test_the_page_uses_no_markup_injection_or_inline_code() -> None:
     assert not re.search(r"\son[a-z]+\s*=", html), "inline event handler"
     assert "style=" not in html
     assert "http://" not in html and "https://" not in html
-    for name in ("app.js", "dom.js", "sse.js", "app.css"):
+    for name in ("app.js", "dom.js", "markdown.js", "sse.js", "app.css"):
         text = static.joinpath(name).read_text(encoding="utf-8")
         assert "http://" not in text.replace("http://www.w3.org/2000/svg", ""), name
         assert "https://" not in text, name
@@ -1285,18 +1429,8 @@ async def approve_card(b: Bench, text: str) -> None:
     card = b.page.locator(
         f'article.card[data-approval-id="{await undecided.get_attribute("data-approval-id")}"]'
     )
-    approve = card.get_by_role("button", name="Approve")
-    await expect(approve).to_have_attribute("aria-disabled", "false", timeout=5000)
     # A card that has just appeared or moved takes a press only once it has come to rest.
-    for _ in range(10):
-        if await approve.count():
-            with contextlib.suppress(PlaywrightError):
-                await approve.click(timeout=1000)
-        with contextlib.suppress(AssertionError):
-            await expect(card).to_contain_text(f"Approved by {OPERATOR} via console", timeout=1000)
-            return
-    texts = await b.page.locator("article.card").all_inner_texts()
-    raise AssertionError(f"the card was never approved: {texts}")
+    await press_approve(card, card.get_by_role("button", name="Approve").click)
 
 
 async def test_a_protocol_is_saved_listed_run_again_and_modified_through_the_chat(tmp_path: Path) -> None:
@@ -1315,6 +1449,7 @@ async def test_a_protocol_is_saved_listed_run_again_and_modified_through_the_cha
         await expect(page.locator(".transcript")).to_contain_text("The plate was mixed.")
 
         # Save: the name is suggested from the protocol's name and the rule is shown.
+        await page.get_by_role("tab", name="Activity").click()  # the Lab panel's jobs
         job = page.locator("#job-list li.job", has_text="Mix the plate").first
         await expect(job).to_contain_text("done")
         await job.get_by_role("button", name=re.compile("Save job")).click()

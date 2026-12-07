@@ -1037,7 +1037,8 @@ async def test_a_write_the_instrument_does_not_take_times_out_and_does_not_hold_
         await transport.open()
         await fill_the_line(made[0][1])
         with pytest.raises(CommandTimeoutError) as info:
-            await transport.write(bytes(16 * 1024 * 1024))
+            async with asyncio.timeout(5):  # a write that is not timed out would wait for ever
+                await transport.write(bytes(16 * 1024 * 1024))
         assert "write: no response within 0.05 s" in info.value.message
         async with asyncio.timeout(5):  # the bytes that never left must not keep the close waiting
             await transport.close()
@@ -1067,7 +1068,8 @@ async def test_a_cancelled_close_still_drops_the_connection_and_what_was_not_sen
         await transport.open()
         before = await fill_the_line(made[0][1])
         with pytest.raises(CommandTimeoutError):
-            await transport.write(data, timeout_s=0.05)
+            async with asyncio.timeout(5):  # a write that is not timed out would wait for ever
+                await transport.write(data, timeout_s=0.05)
         closing = asyncio.create_task(transport.close())
         await asyncio.sleep(0.02)  # close is waiting for the unsent bytes to leave
         closing.cancel()

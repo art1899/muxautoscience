@@ -1,0 +1,17 @@
+# Not part of the demonstration's source, which is: README.md, build.py, page/, sdk/ (without what npm
+# installs and builds there, see sdk/.gitignore), tools/, tests/ and this file (tests/test_build.py checks it).
+# Built sites (site/, site-web/, site-artifact/, ...), Pyodide's downloaded files, the SDK as downloaded to read.
+site*/
+runtime/
+sdk-research/
+.cdn-cache/
+# Caches.
+__pycache__/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+# Working folders of the people who wrote and reviewed it.
+reading/
+scratch/
+shots/
+review-*/

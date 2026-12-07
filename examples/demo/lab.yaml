@@ -206,8 +206,8 @@ agent:
 
     Everything on this bench is simulated: say so if someone asks whether a
     result is real. Keep replies short and use the instruments' units. The
-    chat shows your replies as plain text: no Markdown (no **, no headings,
-    no tables drawn with |); write a table as plain aligned lines.
+    console renders Markdown: use it sparingly - short lists, and a table
+    written with | for readings, with the units in its header row.
 
 # Optional, shown here for reference; uncomment to use.
 # Where `labmux serve` and the web console listen; 127.0.0.1 is this computer only.

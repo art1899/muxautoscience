@@ -45,11 +45,11 @@ python -m venv .venv
 Before you send a change, run what CI runs:
 
 ```bash
-.venv/bin/ruff format src tests
+.venv/bin/ruff format src tests examples/browser
 ```
 
 ```bash
-.venv/bin/ruff check src tests
+.venv/bin/ruff check src tests examples/browser
 ```
 
 ```bash
@@ -75,6 +75,11 @@ the operator console carry the marker `e2e` and are skipped when Playwright is n
 each one is skipped with "run: python -m playwright install chromium" when Playwright is installed
 without its Chromium. To run them, install both, once: `python -m pip install -e '.[dev,e2e]'`, then
 `python -m playwright install chromium`.
+
+The browser demonstration (`examples/browser/`) copies labmux's package and the console's page into a
+web page, replacing a few exact lines of `index.html` and `app.js`; a change to the console or the demo
+bench can break it. CI checks it in a job of its own (`browser-demo`); to run its tests yourself, see
+[docs/browser-demo.md](docs/browser-demo.md#building-and-testing-it).
 
 ## What a change has to satisfy
 

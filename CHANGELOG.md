@@ -39,8 +39,13 @@ This state was published early, for a demonstration. Left out, and to be done be
   were written (`tests/test_hardening_wp*.py`, `tests/test_core_*.py`, `tests/test_final_*.py`)
   and some comments and test names refer to review findings by their working ids; the names should
   say what is tested.
-- **The chat with a real model.** The Claude backend was exercised against a fake transport only;
-  the demonstration is its first run against the API.
+- **labmux's own Claude client against the live API.** The Claude backend
+  (`labmux.agent.anthropic`) was exercised against a fake transport only and has not been run
+  against the API. The recorded walkthrough has Claude's answers, but they reached the console
+  through a bridge made for the recording, not through this backend.
+- **The browser demonstration with a real Claude.** Its API-key way has not been called with a key,
+  and no conversation answered by Claude through either of its two ways is recorded; its GitHub Pages
+  copy waits for Pages to be switched on ([docs/browser-demo.md](docs/browser-demo.md#what-has-been-tried-and-what-has-not)).
 
 ### Added
 
@@ -236,12 +241,39 @@ This state was published early, for a demonstration. Left out, and to be done be
   automating a manual dilution series from the console's chat - plan, dry run, approval card, run,
   results, save, reopen and change - on the bench `examples/demo/lab.yaml`, with a rehearsal that
   plays it through the real console in a browser with a scripted stand-in for the model
-  (`examples/demo/rehearse.py`). The rehearsal passes; the chat with a real model and a real
-  Codespace were not tried.
-- A recorded walkthrough of that demonstration: `docs/img/demo/walkthrough.mp4` (2 min 20 s) and a
-  shorter `walkthrough.gif` in the README, recorded through the real console with the scripted
-  stand-in for the model by `examples/demo/record.py`; captions are added below the picture, and
-  the page is untouched except for a pointer the script draws.
+  (`examples/demo/rehearse.py`). The rehearsal passes; the chat through labmux's own Claude client
+  and a real Codespace were not tried.
+- A recorded walkthrough of that demonstration in which Claude answers:
+  `docs/img/demo/walkthrough.mp4` (5 min 5 s, ten captioned steps) and `walkthrough.gif` in the
+  README (the first five steps at three times the speed). Claude wrote each answer live from
+  labmux's real system prompt, tools and tool results, handed to it through a file bridge made for
+  the recording; labmux's own Claude client was not involved, and the bridge is not in this
+  repository. The scientist's messages were typed by the person recording; the waiting is cut;
+  every instrument is simulated. The page is untouched except for a pointer and a page zoom; the
+  captions are added below the picture.
+  [docs/demo-runbook.md](docs/demo-runbook.md#the-recorded-walkthrough) says what it shows and how
+  it was made.
+- `examples/demo/record.py` records the same scenario with the scripted stand-in for the model, no
+  model and no key needed. It writes to a directory of its own (`--out`, by default beside its
+  scratch directory), not over the published files.
+- The demonstration in a web page ([docs/browser-demo.md](docs/browser-demo.md),
+  [examples/browser/](examples/browser/README.md)): labmux's package, its operator console and the demo
+  bench run in the browser under Pyodide 0.29.0, shipped with the page; there is no server. The chat asks
+  Claude through labmux's own agent loop, so every call still goes through labmux's checks, approvals
+  and limits, with a model backend of the page's own (Claude answers with one JSON object of words and
+  tool calls; no native tool use). Two builds: a claude.ai artifact, in which the chat runs on the
+  viewer's own Claude account (published at <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2>), and a
+  website, in which the visitor enters their own Anthropic API key, kept in the browser and sent only to
+  api.anthropic.com through the official TypeScript SDK. `.github/workflows/pages.yml` builds the website
+  and deploys it to GitHub Pages once Pages is switched on for the repository (it is not yet; until then
+  the workflow says so and deploys nothing). The CI job `browser-demo` downloads the runtime, bundles
+  the SDK, builds both and runs the page's tests in Chromium, with stand-ins for Claude. Tried: a fresh
+  Claude carried the whole scenario through the page's protocol with all 18 replies in the right form
+  (the wording of the page's instructions was changed afterwards and not run again); the API answered a
+  cross-site preflight for the SDK's headers with `access-control-allow-origin: *`; the artifact started
+  and signed in inside the artifact viewer's own shell, with a stand-in answering the chat. Not tried:
+  the real API with a key, by anyone; the page's chat answered by Claude through either of its two ways
+  (none is recorded); the two workflows on GitHub.
 
 - [SAFETY.md](SAFETY.md), the pages under [docs/](docs/index.md), and the
   [examples](examples/README.md): the demo bench, every simulated instrument, a mixed real and

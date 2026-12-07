@@ -23,7 +23,8 @@ from the input side:
   chat breaks long lines itself, before the terminal would, and indents what
   it carried over - otherwise a long enough line of model text would wrap to
   the left margin and could draw a frame there.  Lines at the left margin
-  are labmux's own: the banner, tool calls, notices, and the approval frame,
+  are labmux's own (so is the marked outcome line under a tool call, below):
+  the banner, tool calls, notices, and the approval frame,
   which shows :meth:`ApprovalRequest.render` - the request as labmux
   validated it - and is written in one piece.  The answer is the next line
   the person types; what counts as "yes" depends on the risk (``yes``,
@@ -41,6 +42,21 @@ from the input side:
   asks once whether to stop everything (``Lab.emergency_stop``, which then
   stays engaged until an operator resets it), and without a terminal prints
   the devices that may still be running to stderr.
+
+The look follows the coding assistants people already know from a terminal,
+quietly: the conversation is plain text with a blank line between its parts;
+the model's text is indented and lightly rendered where the terminal has
+styles (``**bold**``, `` `code` ``; lists and tables as written); a tool call
+is one line at the margin - a bullet, the tool's name, its arguments in
+parentheses - with its outcome on the next line behind a corner mark.  The
+bullet is grey while the call runs and takes the outcome's colour when it is
+in: in place (the cursor goes up to it and back) where the call's line is
+still the last thing on a colour terminal, else the call's line is shown
+again above its outcome (after an approval, say).  An indented row of model
+text never starts with the corner mark (it is shown as ``?``), so an outcome
+line cannot be imitated by the model.  Frames - the banner, the approval
+prompt - and the marks are drawn with Unicode characters where the
+terminal's encoding has them all, and with ``+ - | * ->`` where it does not.
 
 Slash commands act as the operator directly on the lab - never through the
 model - with ``CallContext(actor=operator, source="terminal", operator=True)``.
@@ -149,6 +165,13 @@ _NOT_RUN_CODES = frozenset({"skipped", "limit_reached", "not_run", "duplicate_ca
 #: (a turn interrupted while it ran, a result that could not be read), so it is not "not run";
 #: the message says what is known.
 _NO_RESULT_CODES = frozenset({"interrupted", "internal_error"})
+#: The colour of a job's bullet in ``/jobs`` by its status (grey for one still under way).
+_STATUS_STYLES: dict[str, Style] = {
+    "succeeded": "ok",
+    "failed": "error",
+    "denied": "error",
+    "cancelled": "warning",
+}
 #: What two keys of a tool result mean, in the words every front end uses for them.
 REPLAYED_TEXT = (
     "replayed: this request id was used before, so the lab answered with that job and started nothing new"
@@ -179,14 +202,74 @@ _HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _STYLES = {
     "dim": "\x1b[2m",
     "bold": "\x1b[1m",
+    "ok": "\x1b[32m",
     "error": "\x1b[1;31m",
     "warning": "\x1b[33m",
     "frame": "\x1b[1;33m",
-    "you": "\x1b[1;36m",
+    "code": "\x1b[36m",
 }
 _RESET = "\x1b[0m"
+#: labmux's own escape sequences (colour, the cursor moves of :meth:`_Chat._recolour`), for
+#: telling what an output ended with.  Model text never contains one: :func:`safe_text`.
+_OWN_ESCAPES = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
 
-Style = Literal["dim", "bold", "error", "warning", "frame", "you"] | None
+Style = Literal["dim", "bold", "ok", "error", "warning", "frame", "code"] | None
+
+
+@dataclass(frozen=True)
+class _Glyphs:
+    """The marks the chat draws: Unicode where the terminal can show it, plain ASCII elsewhere."""
+
+    #: Before a tool call (its colour says how the call went) and before a job of ``/jobs``.
+    bullet: str
+    #: Before the outcome of a tool call, on the line below it.
+    corner: str
+    #: Between the parts of the hint above the first prompt.
+    dot: str
+    top_left: str
+    top_right: str
+    bottom_left: str
+    bottom_right: str
+    across: str
+    down: str
+    tee_left: str
+    tee_right: str
+
+    @property
+    def text(self) -> str:
+        """Every mark, to find out whether a terminal can show them all."""
+        return "".join(str(value) for value in self.__dict__.values())
+
+
+_UNICODE = _Glyphs(
+    bullet="\u25cf",
+    corner="\u23bf",
+    dot="\u00b7",
+    top_left="\u256d",
+    top_right="\u256e",
+    bottom_left="\u2570",
+    bottom_right="\u256f",
+    across="\u2500",
+    down="\u2502",
+    tee_left="\u251c",
+    tee_right="\u2524",
+)
+_ASCII = _Glyphs(
+    bullet="*",
+    corner="->",
+    dot="-",
+    top_left="+",
+    top_right="+",
+    bottom_left="+",
+    bottom_right="+",
+    across="-",
+    down="|",
+    tee_left="+",
+    tee_right="+",
+)
+#: The width of a frame when the terminal's is not known, and the most a frame takes on a wide one.
+_BOX_WIDTH = 80
+_BOX_MAX = 100
 
 
 # -- text that did not come from labmux ------------------------------------------------------------
@@ -295,6 +378,59 @@ def _capped(label: str, parts: list[str], limit: int = MAX_LINE_CHARS) -> str:
     return line
 
 
+def _glyphs_for(stream: object) -> _Glyphs:
+    """The Unicode marks if ``stream``'s encoding can take every one of them, else the ASCII ones.
+
+    The same test :func:`_write` makes for every text: a character the
+    encoding lacks would be printed as ``?``.
+    """
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        _UNICODE.text.encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return _ASCII
+    return _UNICODE
+
+
+def _paint(text: str, style: Style, color: bool) -> str:
+    return f"{_STYLES[style]}{text}{_RESET}" if color and style is not None and text else text
+
+
+#: A row of a frame: its text and style, or ``None`` for a rule across the frame.
+_BoxRow = tuple[str, Style] | None
+
+
+def _box(rows: list[_BoxRow], *, width: int | None, glyphs: _Glyphs, color: bool, border: Style) -> list[str]:
+    """``rows`` in a closed frame, one string per terminal row.
+
+    The frame is as wide as the terminal (at most :data:`_BOX_MAX` columns,
+    :data:`_BOX_WIDTH` where the width is not known).  A row too long for it
+    is broken and continued further indented, inside the frame: no row
+    reaches the terminal's last column, so the terminal never wraps one.
+    """
+    outer = _BOX_WIDTH if width is None else max(min(width - 1, _BOX_MAX), 16)
+    inner = outer - 4
+
+    def rule(left: str, right: str) -> str:
+        return _paint(left + glyphs.across * (outer - 2) + right, border, color)
+
+    side = _paint(glyphs.down, border, color)
+    out = [rule(glyphs.top_left, glyphs.top_right)]
+    for row in rows:
+        if row is None:
+            out.append(rule(glyphs.tee_left, glyphs.tee_right))
+            continue
+        text, style = row
+        # A continued row is indented a step further than the row it continues (as far as there is room).
+        lead = len(text) - len(text.lstrip(" "))
+        rest = " " * min(lead + len(_CONTINUED), max(inner - 20, len(_CONTINUED)))
+        for piece in _wrapped(text, inner + 1, "", rest):
+            pad = max(inner - sum(map(_cells, piece)), 0)
+            out.append(f"{side} {_paint(piece, style, color)}{' ' * pad} {side}")
+    out.append(rule(glyphs.bottom_left, glyphs.bottom_right))
+    return out
+
+
 # -- the approval prompt ---------------------------------------------------------------------------
 
 
@@ -340,46 +476,51 @@ def _checks(request: ApprovalRequest) -> list[str]:
     return seen
 
 
-def approval_prompt(request: ApprovalRequest, *, color: bool = False, width: int | None = None) -> str:
+def approval_prompt(
+    request: ApprovalRequest, *, color: bool = False, width: int | None = None, unicode: bool = False
+) -> str:
     """The framed approval prompt for a terminal, ending with a newline.
 
     Inside the frame there is only what labmux rendered from the validated
     request (:meth:`ApprovalRequest.render`), cleaned of terminal controls,
-    and labmux's own instructions - never text as a model wrote it.  With
-    ``width`` (the terminal's) every row keeps the frame's bar at the left
-    margin, also where a line is too long for the terminal.
+    and labmux's own instructions - never text as a model wrote it.  Rules
+    across the frame part its title, the request, the points to verify and
+    how to answer.  Every row starts at the left margin with the frame's
+    side, also where a line is too long for the terminal (``width``, the
+    terminal's) and is continued.  ``unicode`` draws the frame with
+    box-drawing characters; without it, with ``+``, ``-`` and ``|``.
     """
     need = required_answer(request)
-    rule = "+" + "=" * (78 if width is None else max(min(78, width - 2), 8))
-    lines = [
-        rule,
-        "| APPROVAL NEEDED - labmux asks you, the operator. Nothing the model writes can answer this.",
-        "|",
+    rows: list[_BoxRow] = [
+        (
+            "APPROVAL NEEDED - labmux asks you, the operator. Nothing the model writes can answer this.",
+            "frame",
+        ),
+        None,
     ]
-    lines += [f"| {safe_text(raw, newlines=False)}" for raw in request.render().splitlines()]
+    rows += [(safe_text(raw, newlines=False), None) for raw in request.render().splitlines()]
     checks = _checks(request)
     if checks:
-        lines += ["|", "| Verify each point in person before you answer:"]
-        lines += [f"|   [ ] {safe_text(check, newlines=False)}" for check in checks]
-    lines.append("|")
+        rows += [None, ("Verify each point in person before you answer:", "bold")]
+        rows += [(f"  [ ] {safe_text(check, newlines=False)}", None) for check in checks]
+    rows.append(None)
     if need == request.digest:
-        lines.append(
-            f"| Risk HIGH: to approve, type the digest of this request, {request.digest} "
-            "(it makes you read the request above)."
+        rows.append(
+            (
+                f"Risk HIGH: to approve, type the digest of this request, {request.digest} "
+                "(it makes you read the request above).",
+                "bold",
+            )
         )
         if checks:
-            lines.append("| Typing it also says: I have verified every point above.")
+            rows.append(("Typing it also says: I have verified every point above.", "bold"))
     elif need == "checked":
-        lines.append("| To approve, type: checked   (it means: I have verified every point above)")
+        rows.append(("To approve, type: checked   (it means: I have verified every point above)", "bold"))
     else:
-        lines.append("| To approve, type: yes")
-    lines.append('| Anything else refuses; "no <reason>" refuses with a reason; Ctrl-C refuses.')
-    lines.append(rule)
-    if width is not None:
-        lines = [row for line in lines for row in _wrapped(line[2:], width, line[:2], "|     ")]
-    if color:
-        lines = [f"{_STYLES['frame']}{line}{_RESET}" for line in lines]
-    return "\n".join(lines) + "\n"
+        rows.append(("To approve, type: yes", "bold"))
+    rows.append(('Anything else refuses; "no <reason>" refuses with a reason; Ctrl-C refuses.', None))
+    glyphs = _UNICODE if unicode else _ASCII
+    return "\n".join(_box(rows, width=width, glyphs=glyphs, color=color, border="warning")) + "\n"
 
 
 def terminal_approver(
@@ -418,7 +559,13 @@ def terminal_approver(
     async def approve(request: ApprovalRequest) -> ApprovalDecision:
         stream = out or sys.stdout
         colored = _use_color(stream) if color is None else color
-        _write(stream, approval_prompt(request, color=colored, width=_terminal_width(stream)) + "approve? ")
+        frame = approval_prompt(
+            request,
+            color=colored,
+            width=_terminal_width(stream),
+            unicode=_glyphs_for(stream) is _UNICODE,
+        )
+        _write(stream, frame + _paint("approve? ", "frame", colored))
         clock = asyncio.get_running_loop().time
         shown = clock()
         try:
@@ -591,6 +738,12 @@ class _ToolCall:
 
     name: str
     events: list[Event] = field(default_factory=list)
+    #: The call as its line shows it (``execute_command(hs_1.start_mixing speed_rpm=300)``).
+    text: str = ""
+    #: How many terminal rows that line took, and how much had been written and typed after it.
+    rows: int = 1
+    writes: int = 0
+    typed: int = 0
 
 
 _HELP = """\
@@ -613,6 +766,9 @@ Commands (they act as you, the operator, directly on the lab - never through the
 Ctrl-C interrupts the model's turn and refuses an open approval; at the prompt, twice within 2 s leaves.
 Lines from the model are indented; lines at the left margin come from labmux.
 The emergency stop here is a software stop: it does not replace the hardware emergency stop."""
+
+#: The hint above the first prompt, in the way of a list of shortcuts.
+_HINT = ("! stops everything", "/help lists the commands", "the left margin is labmux")
 
 _COMMANDS = (
     "/help",
@@ -703,25 +859,62 @@ class _Chat:
         self._model_at_start = True
         self._model_col = 0
         self._line_open = False
+        #: Model text of this block has been shown (leading blank lines of a block are not).
+        self._model_shown = False
+        #: Markdown of model text, where the terminal has styles: inside **bold**, `code`, a ``` block,
+        #: a heading; at the start of a line; a "*" held back that may be the first of "**".
+        self._md_bold = self._md_code = self._md_fence = self._md_heading = False
+        self._md_line_start = True
+        self._md_carry = ""
         #: How many times :meth:`say` has printed (to tell whether a lab event showed anything).
         self._said = 0
+        #: How many writes and typed lines there have been, and what the output ended with
+        #: (without styles): to put one blank line between the parts of a conversation, and to
+        #: tell whether a tool call's line is still the last thing on the screen.
+        self._writes = 0
+        self._typed = 0
+        self._tail = "\n\n"
+        self.glyphs = _glyphs_for(out)
         #: Something of the conversation did not stop when told to (a backend that does not let go).
         self._gave_up = False
 
     # -- output ------------------------------------------------------------------------------------
 
     def _styled(self, text: str, style: Style) -> str:
-        if not self.color or style is None:
-            return text
-        return f"{_STYLES[style]}{text}{_RESET}"
+        return _paint(text, style, self.color)
+
+    def _emit(self, text: str) -> None:
+        """Write ``text`` to the terminal and remember what the output now ends with."""
+        if not text:
+            return
+        _write(self.out, text)
+        self._writes += 1
+        self._tail = (self._tail + _OWN_ESCAPES.sub("", text))[-2:]
 
     def _end_line(self) -> None:
+        if self._md_carry and self._model_line == "text":
+            carry, self._md_carry = self._md_carry, ""
+            self._model_text(carry, "text")
         if self._line_open or self._model_line:
-            _write(self.out, "\n")
+            self._emit("\n")
         self._line_open = False
         self._model_line = ""
         self._model_at_start = True
         self._model_col = 0
+        self._md_bold = self._md_code = self._md_fence = self._md_heading = False
+        self._md_line_start = True
+
+    def _gap(self) -> None:
+        """End the line, and leave one blank line before what comes next (never two)."""
+        self._end_line()
+        if not self._tail.endswith("\n\n"):
+            self._emit("\n")
+
+    def _rows(self, rows: list[str]) -> None:
+        """Print rows that are ready for the terminal (labmux's own, styled and broken already)."""
+        self._end_line()
+        self._emit("\n".join(rows) + "\n")
+        self._said += 1
 
     def say(self, text: str, style: Style = None) -> None:
         """Print labmux's own words at the left margin (each line styled).
@@ -730,31 +923,49 @@ class _Chat:
         indented: what a line quotes (an argument, a device's answer) never
         reaches the left margin by wrapping.
         """
-        self._end_line()
         width = _terminal_width(self.out)
         rows = [row for line in text.split("\n") for row in _wrapped(line, width)]
-        _write(self.out, "\n".join(self._styled(row, style) for row in rows) + "\n")
-        self._said += 1
+        self._rows([self._styled(row, style) for row in rows])
 
     def _model(self, delta: str, kind: Literal["text", "thinking"]) -> None:
         """Print model text as it streams: indented on every row, controls removed.
 
         Every row, also the ones a long line is broken into: the chat breaks
         before the terminal's own wrapping would put model text at the margin.
+        A new block of text (or of thinking) starts after a blank line.
         """
+        text = safe_text(delta)
+        if kind == "text" and self.color:
+            # "**" split over two pieces of the stream would show as two stars: hold the first back.
+            text, self._md_carry = self._md_carry + text, ""
+            if text.endswith("*") and not text.endswith("**"):
+                text, self._md_carry = text[:-1], "*"
+        if not text and not self._md_carry:
+            return
         if self._model_line != kind:
-            self._end_line()
+            self._gap()
             self._model_line = kind
+            self._model_shown = False
+        self._model_text(text, kind)
+
+    def _model_text(self, text: str, kind: Literal["text", "thinking"]) -> None:
         indent = "  " if kind == "text" else "  : "
-        style: Style = None if kind == "text" else "dim"
+        base: Style = None if kind == "text" else "dim"
         width = _terminal_width(self.out)
         room = None if width is None else max(width - 1 - len(indent), 8)
-        for part in re.findall(r"\n|[^\S\n]+|\S+", safe_text(delta)):
+        for part in re.findall(r"\n|[^\S\n]+|\S+", text):
             if part == "\n":
-                _write(self.out, "\n")
+                if self._model_shown:  # blank lines before a block's first words are not shown
+                    self._emit("\n")
                 self._model_at_start = True
                 self._model_col = 0
+                self._md_bold = self._md_code = self._md_heading = False
+                self._md_line_start = True
                 continue
+            styles: list[Style] | None = None
+            if kind == "text" and self.color and not part.isspace():
+                part, styles = self._markdown(part)
+            offset = 0
             while part:
                 cells = sum(map(_cells, part))
                 left = room - self._model_col if room is not None else None
@@ -772,24 +983,82 @@ class _Chat:
                     piece = part[: fits or 1]
                 else:
                     piece = part
+                shown = piece
                 if self._model_at_start:
-                    _write(self.out, indent)
+                    self._emit(indent)
                     self._model_at_start = False
-                _write(self.out, self._styled(piece, style))
+                    if shown.startswith(self.glyphs.corner):
+                        # An indented row that starts with the corner mark is the outcome of a tool call:
+                        # model text does not get to start one so.
+                        shown = "?" + shown[1:]
+                self._emit(
+                    self._painted(shown, styles[offset : offset + len(piece)] if styles else None, base)
+                )
+                self._model_shown = True
                 self._model_col += sum(map(_cells, piece))
+                offset += len(piece)
                 part = part[len(piece) :]
+
+    def _painted(self, text: str, styles: list[Style] | None, base: Style) -> str:
+        """``text`` with a style for each character (runs of one style painted together)."""
+        if styles is None or not self.color:
+            return self._styled(text, base)
+        out: list[str] = []
+        start = 0
+        for index in range(1, len(text) + 1):
+            if index == len(text) or styles[index] != styles[start]:
+                out.append(self._styled(text[start:index], styles[start] or base))
+                start = index
+        return "".join(out)
+
+    def _markdown(self, word: str) -> tuple[str, list[Style]]:
+        """One word of model text as it is shown on a terminal with styles, and the style of each character.
+
+        Light Markdown: ``**bold**`` is bold and `` `code` `` coloured (their
+        marks are not shown), a heading line is bold, the lines of a ```
+        block are coloured; lists, tables and everything else are left as
+        written.  A style ends at the end of its line.
+        """
+        if self._md_line_start:
+            self._md_line_start = False
+            if word.startswith("```"):
+                self._md_fence = not self._md_fence
+                return word, ["code"] * len(word)
+            if re.fullmatch(r"#{1,6}", word):
+                self._md_heading = True
+        if self._md_fence:
+            return word, ["code"] * len(word)
+        chars: list[str] = []
+        styles: list[Style] = []
+        index = 0
+        while index < len(word):
+            if word[index] == "`":
+                self._md_code = not self._md_code
+                index += 1
+                continue
+            if not self._md_code and word.startswith("**", index):
+                self._md_bold = not self._md_bold
+                index += 2
+                continue
+            chars.append(word[index])
+            styles.append("code" if self._md_code else "bold" if self._md_bold or self._md_heading else None)
+            index += 1
+        return "".join(chars), styles
 
     def _model_row(self) -> None:
         """Start a new row of model text (the indentation follows with the next piece)."""
         if not self._model_at_start:
-            _write(self.out, "\n")
+            self._emit("\n")
         self._model_at_start = True
         self._model_col = 0
 
-    def _prompt(self) -> None:
+    def _prompt(self, *, gap: bool = True) -> None:
+        """The quiet ``> `` the person types after, below a blank line."""
         if self.interactive and self.one_shot is None and not self._quitting:
+            if gap:
+                self._gap()
             self._end_line()
-            _write(self.out, self._styled("> ", "you"))
+            self._emit(self._styled("> ", "dim"))
             self._line_open = True
 
     def _reprompt(self) -> None:
@@ -799,9 +1068,9 @@ class _Chat:
             return
         self._end_line()
         if question.kind == "approval":
-            _write(self.out, self._styled("approve? ", "frame"))
+            self._emit(self._styled("approve? ", "frame"))
         else:
-            _write(self.out, "? ")
+            self._emit("? ")
         self._line_open = True
 
     def _error(self, exc: BaseException) -> None:
@@ -847,7 +1116,7 @@ class _Chat:
                 code = await self._run_one_shot(self.one_shot)
                 await self._leave(ask=self.interactive and self.lines is not None and not self._eof)
                 return code
-            self._prompt()
+            self._prompt(gap=False)  # right below the hint
             await self._leaving.wait()
             return 0
         except Exception as exc:
@@ -928,16 +1197,19 @@ class _Chat:
                 log.exception("closing the model backend failed")
 
     def _banner(self) -> None:
+        """The lab, whether it is simulated, the model; how to stop everything; the hint above the prompt."""
         lab = self.lab
         where = "SIMULATED - no real hardware" if lab.simulated else "REAL HARDWARE"
         model = (self.backend.model or self.backend.name) if self.backend is not None else "?"
-        self.say(f'labmux chat - lab "{safe_text(lab.name, newlines=False)}" - {where}', "bold")
         devices = list(lab.devices.values())
         broken = [d.id for d in devices if d.state.value == "error"]
         line = f"{len(devices)} device(s); model: {safe_text(model, newlines=False)}"
         if broken:
             line += f"; out of service: {', '.join(broken)}"
-        self.say(line)
+        title = f'labmux chat - lab "{safe_text(lab.name, newlines=False)}" - {where}'
+        rows: list[_BoxRow] = [(title, "bold" if lab.simulated else "error"), (line, None)]
+        width = _terminal_width(self.out)
+        self._rows(_box(rows, width=width, glyphs=self.glyphs, color=self.color, border="dim"))
         if lab.estop.engaged:
             reason = safe_text(lab.estop.reason, newlines=False)
             self.say(
@@ -953,7 +1225,9 @@ class _Chat:
                 "interrupts the turn, and only the hardware emergency stop stops the instruments."
             )
         if self.one_shot is None:
-            self.say("/help lists the commands. Model text is indented; the left margin is labmux.", "dim")
+            dot = f" {self.glyphs.dot} "
+            self._gap()
+            self.say(dot.join(_HINT), "dim")
 
     # -- input -------------------------------------------------------------------------------------
 
@@ -984,6 +1258,9 @@ class _Chat:
     def _on_line(self, line: str) -> None:
         """Every typed line comes here the moment it arrives.  Never awaits."""
         self._line_open = False
+        self._typed += 1
+        if self.interactive:  # the terminal echoed the line and its Enter: a row has ended
+            self._tail = (self._tail + "\n")[-2:]
         stripped = line.strip()
         if stripped == "!" or stripped.startswith("/estop"):
             self._emergency_stop(stripped[len("/estop") :].strip() if stripped.startswith("/estop") else "")
@@ -1001,7 +1278,7 @@ class _Chat:
                 self._worker = asyncio.ensure_future(self._work_backlog())
             return
         if not stripped:
-            self._prompt()
+            self._prompt(gap=False)
             return
         if stripped.startswith("/"):
             self._spawn(self._command(stripped))
@@ -1101,7 +1378,7 @@ class _Chat:
             self._question = question
             try:
                 self.say(text, "bold")
-                _write(self.out, "? ")
+                self._emit("? ")
                 self._line_open = True
                 return await question.future
             finally:
@@ -1167,7 +1444,8 @@ class _Chat:
         self.turn = asyncio.ensure_future(self._turn(text))
         await asyncio.wait([self.turn])
         stop = self.turn.result() if not self.turn.cancelled() else "interrupted"
-        self.say(f"[turn finished: {stop}]", "bold" if stop == "end" else "error")
+        self._gap()
+        self.say(f"[turn finished: {stop}]", "dim" if stop == "end" else "error")
         return 0 if stop == "end" else 1
 
     async def _turn(self, text: str) -> str:
@@ -1176,6 +1454,7 @@ class _Chat:
         if agent is None:
             return "error"
         stop = "error"
+        self._gap()  # the person's line, a blank line, the turn
         try:
             async with contextlib.aclosing(agent.ask(text)) as events:
                 async for event in events:
@@ -1218,8 +1497,13 @@ class _Chat:
                 reason = safe_text(event.reason, newlines=False)
                 self.say(f"[the reply above was withdrawn ({reason}); none of it counts]", "dim")
             elif isinstance(event, ToolStarted):
-                self._tool = _ToolCall(event.name)
-                self.say(f"-> {_describe_call(event.name, event.arguments)}", "bold")
+                text = _describe_call(event.name, event.arguments)
+                self._gap()
+                rows = self._call_rows(text, "dim")  # a grey bullet while the call runs
+                self._rows(rows)
+                self._tool = _ToolCall(
+                    event.name, text=text, rows=len(rows), writes=self._writes, typed=self._typed
+                )
             elif isinstance(event, ToolFinished):
                 self._tool_finished(event)
             elif isinstance(event, Notice):
@@ -1241,7 +1525,33 @@ class _Chat:
             if data.get("finished") is True:
                 self._shown_jobs.add(job_id)
         line, alerts = _describe_outcome(event.is_error, data)
-        self.say(line, "error" if event.is_error else None)
+        if not event.is_error:
+            line = line.removeprefix("ok ")  # a call that worked is said by its job's status (or result)
+        error = data.get("error")
+        code = error.get("code") if isinstance(error, Mapping) else None
+        how: Style = "ok"
+        if event.is_error:
+            how = (
+                "warning"
+                if code in _NOT_RUN_CODES or code in _NO_RESULT_CODES or code == "stopped"
+                else "error"
+            )
+        call = self._tool
+        if call is not None and call.text:
+            if call.writes == self._writes and call.typed == self._typed and not self._line_open:
+                self._recolour(call, how)  # the call's line is still the last one: colour its bullet
+            else:
+                # Something came between the call and its outcome (an approval, say): show the call again.
+                self._gap()
+                self._rows(self._call_rows(call.text, how))
+        corner = self.glyphs.corner
+        first = f"  {corner} "
+        width = _terminal_width(self.out)
+        rows = _wrapped(line, width, first, " " * len(first))
+        text_style: Style = "error" if event.is_error else None
+        styled = [f"  {self._styled(corner, how)} {self._styled(rows[0][len(first) :], text_style)}"]
+        styled += [self._styled(row, text_style) for row in rows[1:]]
+        self._rows(styled)
         for alert in alerts:
             self.say(f"!! {alert}", "error")
         # Lab events the call itself caused were just reported by its result.
@@ -1255,6 +1565,27 @@ class _Chat:
                 continue
             self._show_event(held_event)
 
+    def _call_rows(self, text: str, how: Style) -> list[str]:
+        """The line of a tool call - bullet, name, arguments - as terminal rows, styled."""
+        bullet = self.glyphs.bullet
+        rows = _wrapped(text, _terminal_width(self.out), f"{bullet} ")
+        name, paren, rest = rows[0][len(bullet) + 1 :].partition("(")
+        first = f"{self._styled(bullet, how)} {self._styled(name, 'bold')}{paren}{rest}"
+        return [first, *rows[1:]]
+
+    def _recolour(self, call: _ToolCall, how: Style) -> None:
+        """Colour the bullet of the call's line, which is still the last thing on the screen.
+
+        Only where colour is shown on a terminal of known width, and for a
+        line of a few rows: the cursor goes up to the bullet and comes back.
+        Without that the bullet stays grey; the outcome line below says the
+        same in any case.
+        """
+        if not self.color or _terminal_width(self.out) is None or not 1 <= call.rows <= 3:
+            return
+        n = call.rows
+        _write(self.out, f"\x1b[{n}A\r{self._styled(self.glyphs.bullet, how)}\x1b[{n}B\r")
+
     # -- the approver ------------------------------------------------------------------------------
 
     async def _approve(self, request: ApprovalRequest) -> ApprovalDecision:
@@ -1262,9 +1593,15 @@ class _Chat:
             question = _Question("approval", asyncio.get_running_loop().create_future(), request)
             self._question = question
             try:
-                self._end_line()
-                _write(self.out, approval_prompt(request, color=self.color, width=_terminal_width(self.out)))
-                _write(self.out, self._styled("approve? ", "frame"))
+                self._gap()
+                frame = approval_prompt(
+                    request,
+                    color=self.color,
+                    width=_terminal_width(self.out),
+                    unicode=self.glyphs is _UNICODE,
+                )
+                self._emit(frame)
+                self._emit(self._styled("approve? ", "frame"))
                 self._line_open = True
                 question.shown_at = asyncio.get_running_loop().time()
                 try:
@@ -1298,7 +1635,7 @@ class _Chat:
                         False, self.operator, "terminal", f"refused at the terminal ({question.ended_by})"
                     )
                 if decision.approved:
-                    self.say(f"{request.id} approved by {safe_text(self.operator, newlines=False)}.", "bold")
+                    self.say(f"{request.id} approved by {safe_text(self.operator, newlines=False)}.", "ok")
                 else:
                     self.say(f"{request.id} refused; nothing of it runs.", "bold")
                 return decision
@@ -1526,7 +1863,16 @@ class _Chat:
         if not jobs:
             self.say("No jobs yet.")
             return
-        self.say("\n".join(_job_line(job.snapshot()) for job in jobs) + "\n(/jobs JOB shows all of one job)")
+        width = _terminal_width(self.out)
+        bullet = self.glyphs.bullet
+        rows: list[str] = []
+        for job in jobs:
+            snapshot = job.snapshot()
+            how = _STATUS_STYLES.get(str(snapshot.get("status")), "dim")
+            wrapped = _wrapped(_job_line(snapshot), width, f"{bullet} ")
+            rows += [f"{self._styled(bullet, how)}{wrapped[0][len(bullet) :]}", *wrapped[1:]]
+        rows.append(self._styled("(/jobs JOB shows all of one job)", "dim"))
+        self._rows(rows)
 
     async def _stop_device(self, device_id: str) -> None:
         self.say(f"Stopping {safe_text(device_id, newlines=False)} ...", "bold")
@@ -1823,10 +2169,10 @@ class _Chat:
 
 
 def _describe_call(name: str, arguments: object) -> str:
-    """``execute_command shaker_1.start_shaking speed_rpm=300 duration_s=60``: one line, values shortened."""
+    """``execute_command(shaker_1.start_shaking speed_rpm=300 duration_s=60)``: one line, values shortened."""
     label = safe_text(name, newlines=False)
     if not isinstance(arguments, Mapping):
-        return f"{label} {_short(arguments)}"
+        return f"{label}({_short(arguments)})"
     args = dict(arguments)
     parts: list[str] = []
     if (
@@ -1834,14 +2180,15 @@ def _describe_call(name: str, arguments: object) -> str:
         and isinstance(args.get("device_id"), str)
         and isinstance(args.get("command"), str)
     ):
-        label += f" {_short(args.pop('device_id'))}.{_short(args.pop('command'))}"
+        parts.append(f"{_short(args.pop('device_id'))}.{_short(args.pop('command'))}")
         params = args.pop("params", None)
         if isinstance(params, Mapping):
             parts += [f"{_short(key)}={_short(value)}" for key, value in params.items()]
         elif params is not None:
             parts.append(f"params={_short(params)}")
     parts += [f"{_short(key)}={_short(value)}" for key, value in args.items()]
-    return _capped(label, parts)
+    inside = _capped("", parts, MAX_LINE_CHARS - len(label) - 2).lstrip(" ")
+    return f"{label}({inside})"
 
 
 #: Keys of a tool result that the outcome line already accounts for.

@@ -7,7 +7,8 @@
 3. docs/capabilities.md is generated: change a capability, then run python scripts/gen_capability_docs.py.
 4. Commands are in ```bash blocks (or inline code starting with "labmux "); every "labmux SUBCOMMAND" there
    exists, with its --options and, where it takes one, a valid action word (labmux estop reset).
-5. No file contains TODO, TBD, XXX, a github.com/labmux link or a literal token-looking string.
+5. No file contains TODO, TBD, XXX, a github.com/labmux link or a literal token-looking string (a hash is not
+   a token: hex digests and the subresource-integrity hashes of a package-lock.json pass).
 6. Packaging: the source distribution ships every file that its tests and its documents need, and tests
    marked ``hardware`` do not run unless they are asked for.
 """
@@ -48,9 +49,36 @@ _SKIP_DIRS = {
 }
 
 
+def _git_ignored_dirs() -> frozenset[str]:
+    """The directories of this checkout that git ignores as a whole, relative to the repository with a
+    trailing ``/`` (``examples/browser/site/``, ``examples/browser/runtime/``, ...): built or downloaded,
+    never committed.  None outside a git checkout: a source distribution holds no such directory.
+    """
+    if not (ROOT / ".git").exists():
+        return frozenset()
+    try:
+        done = subprocess.run(
+            ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    if done.returncode != 0:
+        return frozenset()
+    return frozenset(name for name in done.stdout.split("\0") if name.endswith("/"))
+
+
+_GIT_IGNORED_DIRS = _git_ignored_dirs()
+
+
 def _skipped_dir(directory: Path) -> bool:
     """Not documentation: a hidden directory (a contributor's ``.venv-311``, tools' caches), a
-    virtual environment whatever its name (it has a ``pyvenv.cfg``), build output.
+    virtual environment whatever its name (it has a ``pyvenv.cfg``), build output, and in a git
+    checkout any directory that git ignores (the browser demonstration's built sites and downloads).
 
     ``.github`` is the one hidden directory with documents of the repository's own (the pull request
     template); it is checked.
@@ -61,6 +89,10 @@ def _skipped_dir(directory: Path) -> bool:
         or name in _SKIP_DIRS
         or name.endswith(".egg-info")
         or (directory / "pyvenv.cfg").is_file()
+        or (
+            directory.is_relative_to(ROOT)
+            and directory.relative_to(ROOT).as_posix() + "/" in _GIT_IGNORED_DIRS
+        )
     )
 
 
@@ -472,6 +504,11 @@ _PLACEHOLDER = re.compile(r"\b(TODO|TBD|XXX)\b|github\.com/labmux")
 _KEY = re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}")
 _RUN = re.compile(r"[A-Za-z0-9_-]{20,}")
 _CAMEL = re.compile(r"(?:[A-Z][a-z]+|[0-9]+)+")
+#: Public, not secret: a subresource-integrity hash, as npm writes it into package-lock.json
+#: ("integrity": "sha512-..."), and the address of a published claude.ai artifact (the browser demonstration's).
+_PUBLIC = re.compile(
+    r"\bsha(?:256|384|512)-[A-Za-z0-9+/]{40,}={0,2}|https://claude\.ai/artifact/[A-Za-z0-9]+\b"
+)
 
 
 def _tokens(line: str) -> list[str]:
@@ -479,9 +516,12 @@ def _tokens(line: str) -> list[str]:
 
     A random token mixes upper case, lower case and digits within long stretches; identifiers
     (``hamilton_96_tiprack_300uL_filter``, ``usb-FTDI_FT232R_USB_UART_A10K2XYZ-if00-port0``,
-    ``Ne1000SyringePump``) mix them only in short pieces or as capitalised words.
+    ``Ne1000SyringePump``) mix them only in short pieces or as capitalised words.  The hash of a
+    published package (``sha512-`` and its base64 digest) and the link to a published claude.ai
+    artifact are public, not secrets.
     """
     found = [m.group(0) for m in _KEY.finditer(line)]
+    line = _PUBLIC.sub("", line)
     for run in _RUN.findall(line):
         for piece in re.findall(r"[A-Za-z0-9]{10,}", run):
             mixed = all(re.search(c, piece) for c in ("[A-Z]", "[a-z]", "[0-9]"))
@@ -537,6 +577,11 @@ def test_the_token_pattern_finds_tokens_and_spares_names() -> None:
     assert not _tokens("port: /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A10K2XYZ-if00-port0")
     assert not _tokens("hamilton_96_tiprack_300uL_filter and Ne1000SyringePump")
     assert not _tokens("a3f0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8")  # a hash, not a credential
+    integrity = "sha512-" + "Q2xhdWRlIHdyb3RlIHRoaXMgYXMgYSBzdGFuZC1pbi4K0Z9yYW5kb20vYmFzZTY0" * 2 + "Aa=="
+    assert not _tokens(f'      "integrity": "{integrity}",')  # a package's hash in package-lock.json
+    assert _tokens("Bearer " + integrity[7:])  # the same characters without the sha512- prefix are not spared
+    assert not _tokens("Try it: <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (public).")
+    assert _tokens("https://claude.ai/console/#token=7bCK2LKdQgEztQy4bYKKY2")
 
 
 # --------------------------------------------------------------------------
@@ -633,6 +678,11 @@ def test_git_ignores_nothing_that_the_documents_and_the_dev_container_need() -> 
     """A file that exists here but that ``.gitignore`` matches is never committed: links to it break
     for everyone else, and scripts that copy it fail.  (A rule ``demo/`` once matched ``examples/demo/``
     and ``docs/img/demo/`` as well as the folder it was meant for.)
+
+    The browser demonstration's own ``.gitignore`` files keep its built sites and downloads out
+    (``examples/browser/site/``, ``runtime/``, ``sdk/node_modules/``, ...); what they match inside that
+    folder is checked by its own tests (``examples/browser/tests/test_build.py``), not here.  Every
+    other rule is checked here, also for files in that folder.
     """
     if not (ROOT / ".git").exists():
         pytest.skip("not a git checkout (a source distribution has no .gitignore to go wrong)")
@@ -648,16 +698,26 @@ def test_git_ignores_nothing_that_the_documents_and_the_dev_container_need() -> 
     assert "examples/demo/lab.yaml" in wanted and "docs/demo-runbook.md" in wanted
     try:
         answer = subprocess.run(
-            ["git", "check-ignore", "--stdin"],
-            input="\n".join(wanted),
+            ["git", "check-ignore", "--verbose", "-z", "--stdin"],
+            input="\0".join(wanted),
             capture_output=True,
             text=True,
             cwd=ROOT,
-            timeout=30,
+            timeout=60,
             check=False,
         )
     except FileNotFoundError:
         pytest.skip("git is not installed")
-    ignored = answer.stdout.split()
     assert answer.returncode in (0, 1), answer.stderr
-    assert not ignored, f".gitignore matches files the repository must ship: {ignored}"
+    fields = answer.stdout.split("\0")
+    browser = "examples/browser/"
+    ignored = [
+        path
+        for source, _line, pattern, path in zip(
+            fields[0::4], fields[1::4], fields[2::4], fields[3::4], strict=False
+        )
+        if path
+        and not pattern.startswith("!")  # a negated rule: the path is kept in
+        and not (source.startswith(browser) and path.startswith(browser))
+    ]
+    assert not ignored, f".gitignore matches files the repository must ship: {ignored[:20]}"

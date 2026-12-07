@@ -1,0 +1,114 @@
+# The browser demonstration of labmux on GitHub Pages: the web build of examples/browser/, in which the
+# chat asks Claude with the visitor's own Anthropic API key (examples/browser/README.md, docs/browser-demo.md).
+#
+# It builds Pyodide's files, downloaded and checked against their SHA-256 (tools/fetch_runtime.py); the Claude
+# API library, bundled from the exact versions in examples/browser/sdk/package-lock.json (npm ci, then npm run
+# build); and the site (build.py --target web) into _site, which is published as it is.
+#
+# It deploys only when GitHub Pages is switched on for this repository with "GitHub Actions" as its source
+# (Settings, Pages, Source: GitHub Actions).  Until then the first job says so in a notice and the build and
+# deploy jobs are skipped: the run succeeds and nothing is deployed.  Once Pages is on, the next push that
+# changes the demonstration, or a run started by hand (Actions, this workflow, Run workflow), deploys it.
+
+name: Browser demonstration (GitHub Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/labmux/**"
+      - "examples/browser/**"
+      - "examples/demo/lab.yaml"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+# One deployment at a time; a newer run waits for the one in progress instead of cancelling it.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  pages-enabled:
+    name: is GitHub Pages on
+    runs-on: ubuntu-latest
+    permissions:
+      pages: read
+    outputs:
+      deploy: ${{ steps.ask.outputs.deploy }}
+    steps:
+      - id: ask
+        name: Ask the GitHub API whether Pages is enabled, and from which source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 200 with build_type "workflow": Pages deploys from GitHub Actions.  404: Pages is not enabled.
+          if source=$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .build_type 2> answer.txt); then
+            if [ "$source" = "workflow" ]; then
+              echo "GitHub Pages is enabled and takes its site from GitHub Actions: building and deploying."
+              echo "deploy=true" >> "$GITHUB_OUTPUT"
+            else
+              message="GitHub Pages takes its site from a branch here (build type: ${source}), not from GitHub Actions: nothing was deployed. Switch the source under Settings, Pages, Source: GitHub Actions, then run this workflow again."
+              echo "::notice title=Nothing was deployed::${message}"
+              echo "${message}" >> "$GITHUB_STEP_SUMMARY"
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+            fi
+          elif grep -q "HTTP 404" answer.txt; then
+            message="GitHub Pages is not enabled for this repository: nothing was deployed. Switch it on under Settings, Pages, Source: GitHub Actions, then run this workflow again."
+            echo "::notice title=Nothing was deployed::${message}"
+            echo "${message}" >> "$GITHUB_STEP_SUMMARY"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not ask the GitHub API whether Pages is enabled: $(cat answer.txt)"
+            exit 1
+          fi
+
+  build:
+    needs: pages-enabled
+    if: needs.pages-enabled.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download Pyodide's files (checked against their SHA-256)
+        run: python examples/browser/tools/fetch_runtime.py
+
+      - name: Bundle the Claude API library (exact versions from package-lock.json)
+        working-directory: examples/browser/sdk
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build the site (web target)
+        run: python examples/browser/build.py --repo . --target web --out _site
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -6,8 +6,9 @@ a person sees it, approves or refuses it, stops a device or the whole lab, and r
 stop. A model cannot write to it: it has no tool that reaches the console, and the console takes
 nothing from a model as an instruction.
 
-The screenshots on this page are real: Chromium (through Playwright) at 1280 pixels wide, against
-the simulated demo bench from `labmux init`, with a scripted model in the chat.
+The screenshots on this page are real: Chromium (through Playwright) at 1280 pixels wide in the
+light theme, against the simulated demo bench (`examples/demo/lab.yaml`), with a scripted model in
+the chat.
 
 ## Starting it
 
@@ -90,45 +91,70 @@ the name, never the token. A page opened without the token shows a field for it 
 
 ## The page
 
-![The console with a request from the browser chat waiting: header, approvals, devices.](img/console-overview.png)
+![The console with a request from the browser chat waiting: the header, the sidebar, the conversation with the approval card under the tool call that waits for it, and the Lab panel with the devices.](img/console-overview.png)
 
-**Header.** The lab's name; a banner that says `SIMULATED - no real hardware`, `REAL HARDWARE`, or
-`REAL HARDWARE (some devices simulated)`; the connection state (`live`, `connecting...`,
-`reconnecting`, `not connected`, `signed out`); a button `1 request waiting for you` while something waits (it jumps
-to the request); your name and **Sign out**; and the **EMERGENCY STOP** button. The browser tab's
-title shows the number of waiting requests, and starts with `STOPPED - ` while the emergency stop
-is engaged.
+The page is laid out like a chat: a header across the top, the conversations on the left, the
+conversation in the middle, and the Lab panel on the right. The header, with the emergency stop and
+the SIMULATED or REAL HARDWARE banner, stays at the top of the window at every width and in both
+themes; nothing folds it away.
+
+**Header.** From the left: a button that shows or hides the sidebar; the lab's name; a banner that
+says `SIMULATED - no real hardware`, `REAL HARDWARE`, or `REAL HARDWARE (some devices simulated)`;
+the connection state (`live`, `connecting...`, `reconnecting`, `not connected`, `signed out`); a
+button `1 waiting for you` while something waits (it jumps to the request); **Lab**, which shows or
+hides the Lab panel; your name and **Sign out**; and, at the right, the **EMERGENCY STOP** button
+with the reminder that it is a software stop. The browser tab's title shows the number of waiting
+requests, and starts with `STOPPED - ` while the emergency stop is engaged.
 
 **Notices.** Below the header, the lab's own warnings, and the error notices of any browser chat -
 for example that the lab reported an instrument may not be in its safe state. A chat's notices
 show whether or not that chat is open, and stay until dismissed (the page keeps the last 8).
 
-**Waiting for your decision.** One card per request that waits for a person (see
-[Approving](#approving)). "Nothing is waiting for your decision." when there is none.
+**Sidebar** (left). **New chat**; the list of conversations (the one shown is marked; `working`
+while its model has a turn running; its x is **Close this chat**); **Saved automations** (see
+[Saved automations](#saved-automations)); and at the bottom the theme: **System**, **Light** or
+**Dark** (the browser remembers the choice).
 
-**Chat.** The browser chat (see [The chat](#the-chat)).
+**Conversation** (middle). The browser chat (see [The chat](#the-chat)), with the message box at
+the bottom. A request that this conversation caused appears in it as a card, under the tool call
+that waits for it. Any other request - from another chat, an MCP client, the command line, or one
+the page cannot place - appears in **Waiting for your decision**, just above the message box (see
+[Approving](#approving)). Under the message box the page says "Nothing is waiting for your
+decision." when there is nothing.
 
-**Devices.** Every device with its name and id, its state (`ready`, `busy`, `error`, ...), whether
-it is simulated, and its capabilities. **Details** opens the device's commands and properties and
-reads the properties every 2 seconds while it is open. **Stop** stops that device at once and
-cancels its jobs; no confirmation is asked. When the device has accepted the stop, it says so:
-"Accepted the stop at HH:MM. Parts that were moving may still be coming to rest: read the device's
-state before anyone reaches in."
+**Lab panel** (right), with three tabs:
 
-**Activity.** The jobs - active ones first, then finished ones, up to 30 - each with who asked, how
-(`via web-chat`, `via mcp`, ...), its state, progress, error, and a **Cancel** button while it can
-be cancelled. Below them the newest 30 records of the audit log, newest last.
+* **Devices.** Every device with its name and id, its state (`ready`, `busy`, `error`, ...),
+  whether it is simulated, and its capabilities. **Details** opens the device's commands and
+  properties and reads the properties every 2 seconds while it is open. **Stop** stops that device
+  at once and cancels its jobs; no confirmation is asked. When the device has accepted the stop,
+  it says so: "Accepted the stop at HH:MM. Parts that were moving may still be coming to rest:
+  read the device's state before anyone reaches in."
+* **Activity** (with the number of active jobs). The jobs - active ones first, then finished ones,
+  up to 30 - each with who asked, how (`via web-chat`, `via mcp`, ...), its state, progress, error,
+  and a **Cancel** button while it can be cancelled.
+* **Audit log.** The newest 30 records of the audit log, newest last.
+
+In a window narrower than 1100 pixels the Lab panel opens over the conversation as a drawer
+(**Lab** opens it, its x or Escape closes it); below 760 pixels the sidebar does the same with the
+button at the left of the header. The header stays in view either way.
 
 Everything the page shows that came from a device, a driver, a model or a configuration file -
 names, messages, results - is shown as plain text, never as markup.
 
 ## Approving
 
-![An approval card: the request, its parameters with units and allowed ranges, three checks to tick, Deny and Approve.](img/console-approval-card.png)
+![An approval card: who asks, the risk and SIMULATED badges, the device, what will run with its parameters, units and allowed ranges opened, three checks to tick, a comment, Deny and Approve.](img/console-approval-card.png)
 
-A card shows what labmux validated, not what a model wrote about it: who asks and through which
-front end (`model:scripted-demo via web-chat`), whether the device is simulated, the driver's
-maturity, the exact call with every parameter, unit and allowed range (a parameter that is an
+A card is framed in the flow of the conversation (or in **Waiting for your decision** above the
+message box) and waits for you. Its title says who asks for what ("model:scripted asks to run spin
+on Centrifuge", "... asks to run a protocol of 11 steps"), with the risk and, for a simulated
+device, a **SIMULATED** badge beside it. It shows what labmux validated, not what a model wrote
+about it: who asks and through which front end (`model:scripted via web-chat`), whether the device
+is simulated, the driver's maturity, and under **What will run** (for a protocol, **The whole plan,
+in order**, one numbered line per step with its risk) the exact call with every parameter given.
+**Parameters: units and allowed ranges** under a call opens the table of every parameter, its
+unit and its allowed range (a parameter that is an
 alternative to one that was given, such as `speed_rpm` next to `rcf_xg`, shows no range), the
 reasons for the risk, and the points the instrument's capability asks you to verify in person.
 A parameter given as text is shown quoted, so that `"120"` (text) does not read like `120` (a
@@ -152,13 +178,15 @@ identical content), its job and a countdown (`expires in 4:59`) are at the botto
 * There is no "approve all".
 
 After a decision the card says, for a short while, what happened, for example "Approved by pat via
-console. The lab runs it now." or "Denied by pat via console. Nothing was run." The first answer
+console. The lab runs it now." or "Denied by pat via console. Nothing was run." In the
+conversation the card then folds to that one line, which stays as part of the record; in **Waiting
+for your decision** it leaves. The first answer
 counts, wherever it was given: if the terminal chat or an MCP client's dialog answered first, the
 card names that approver and channel (`via terminal`, `via mcp`). Other endings say so as well
 ("Expired: nobody decided in time. Nothing was run.", "Withdrawn: the request was cancelled (by its
 requester, a stop or the emergency stop). Nothing was run.").
 
-Requests from every front end end up here: the browser chat's always, an MCP client's when the
+Requests from every front end end up on the page: the browser chat's always, an MCP client's when the
 client cannot ask its user or the risk is above what a client may approve
 ([mcp.md](mcp.md#approvals)), the terminal chat's in addition to its own prompt.
 
@@ -172,10 +200,10 @@ they are answered or expire. The audit log records `console.attached` and `conso
 
 **EMERGENCY STOP** (click, tap, Enter on the focused button, or Ctrl+Shift+S anywhere on the page)
 engages the lab's emergency stop with no confirmation step and is never disabled. Every job is
-cancelled and every device is told to stop. The panel under the header then shows who engaged it,
-when and why, and each device's answer:
+cancelled and every device is told to stop. A red panel opens under the header, across the whole
+width, and shows who engaged it, when and why, and each device's answer:
 
-![The emergency stop panel: every device accepted the stop, the lab's reminder that moving parts may still be coming to rest, and the Reset button.](img/console-estop.png)
+![The header with the emergency stop panel under it: every device accepted the stop, the lab's reminder that moving parts may still be coming to rest, and the Reset button.](img/console-estop.png)
 
 Each device that accepted the stop is listed as `accepted the stop`, and below them the lab says
 that parts that were moving may still be coming to rest and that each device's properties should
@@ -213,7 +241,7 @@ The page learns what happens in the lab from one event stream. When that stream 
 says so, dims what it shows and tries again after 1 second, then after 2, 4, 8 and at most every
 10 seconds:
 
-![The header while the server cannot be reached: "reconnecting", and a banner that the page is not showing current state.](img/console-reconnecting.png)
+![The header while the server cannot be reached, with the emergency stop still engaged: "reconnecting", and a banner that the page is not showing current state.](img/console-reconnecting.png)
 
 * The lab is not affected: jobs go on, and nothing is stopped because a page lost its connection.
 * While the page is disconnected it is not showing the current state; it says so in the banner.
@@ -237,30 +265,46 @@ active and asks whether to stop all devices; closing the lab cancels jobs but st
 
 ## The chat
 
-The **Chat** panel is the browser chat: a conversation with the same model settings as
-`labmux chat`, held by the server (a reload shows the same conversation). Type a message and press
-Enter (Shift+Enter starts a new line). **New chat** starts another conversation, **Close this
-chat** ends one, and **Stop the model** interrupts a turn; jobs it started keep running. What the
-model asks for that needs a decision appears as a card under "Waiting for your decision", never in
-the chat itself, and the chat shows a button that takes you to it. Tool calls that the conversation
-itself did not carry out (`skipped`, `limit_reached`, `interrupted`, `not_run`, ...) are shown as
-not run. Limits and what is recorded are in [chat.md](chat.md#the-browser-chat). Without a model
-(`labmux serve --no-chat`, `labmux mcp --console`) the panel says why there is none and what can
-be done about it - for `--no-chat`, "Start 'labmux serve' again without --no-chat." - and that an
-MCP client can operate the lab instead.
+The conversation in the middle of the page is the browser chat: a conversation with the same
+model settings as `labmux chat`, held by the server (a reload shows the same conversation). An
+empty conversation asks "What should the bench do?" and offers a few starters; a starter fills the
+message box and sends nothing. Type in the message box at the bottom ("Describe what the bench
+should do") and press Enter or the round send button (Shift+Enter starts a new line). Your messages
+are shown on the right, with your name and the time; the model's answers are plain text under
+"Model · *its name*", with lists, tables, bold and code shown as such, and a line "End of the
+model's turn" when it is done. **New chat** (top of the sidebar) starts another conversation, the x
+beside a conversation in the sidebar is **Close this chat**, and while a turn runs the send button
+becomes **Stop the model**, which interrupts the turn; jobs it started keep running. When you have
+scrolled up, **Jump to the latest** takes you back to the end.
+
+Each tool call of the model is one line: a status bullet, the tool's name and a short form of its
+arguments, and the outcome at the right (`ok`, `running...`, `waiting for your decision`, ...).
+The result is on the next line behind a corner mark, for example
+`valid - 11 steps, 3 need approval - nothing ran (dry run)` or
+`Job job-...: done - 100 % - all 11 steps completed`; a click on the line opens the call's
+details. What the model asks for that needs a decision appears as a card
+under the tool call that waits for it, and the line under the call says "Waiting for your approval
+below - show the request". Tool calls that the conversation itself did not carry out (`skipped`,
+`limit_reached`, `interrupted`, `not_run`, ...) are shown as not run. Limits and what is recorded
+are in [chat.md](chat.md#the-browser-chat). Without a model (`labmux serve --no-chat`,
+`labmux mcp --console`) the conversation says why there is none and what can be done about it -
+for `--no-chat`, "Start 'labmux serve' again without --no-chat." - and that an MCP client can
+operate the lab instead.
 
 ## Saved automations
 
 A protocol that has finished can be kept under a name and used again. Every finished protocol job
-(under Activity, and under the tool call in the chat) has a **Save** button: it asks for a name
+(on the job's line under the tool call in the chat, and in the Lab panel's **Activity** tab) has a
+**Save as an automation** button: it opens a dialog that asks for a name
 (lower-case letters, digits, `-` and `_`, starting with a letter or a digit, at most 63
 characters; the protocol's own name is suggested) and an optional description, and writes
 `automations/<name>.yaml` next to `lab.yaml`. A name that is taken is not overwritten unless you
 press **Replace it**. A lab started without a configuration file (built in Python) has nowhere to
-keep them, and the panel and the Save buttons do not appear.
+keep them, and the list and the Save buttons do not appear.
 
-The **Saved automations** panel lists them with their description, number of steps, devices and
-when and by whom they were saved:
+**Saved automations**, in the sidebar under the conversations, lists them with their description,
+number of steps, devices and when and by whom they were saved. The buttons of an automation show
+when the pointer is over it or the keyboard focus is in it (on a touch screen, always):
 
 * **Run again** sends the chat a message - `Run the saved automation "<name>" again: validate it
   with a dry run, show me the plan, then run it.` - followed by the saved steps.
@@ -273,7 +317,7 @@ Nothing runs from a saved file by itself, and the page never runs a protocol: th
 steps and submits them (or a changed version) with `run_protocol`, so every check, every limit
 and every approval applies exactly as for any other request. In the chat, a message that carries
 saved steps shows your sentence and the steps folded away under "saved steps (N)". Without a model
-Run again and Modify are off, and the panel says why. In the terminal chat the same files are
+Run again and Modify are off, and the list says why. In the terminal chat the same files are
 used through `/save` and `/load` ([chat.md](chat.md)).
 
 ## For programs

@@ -1,10 +1,20 @@
-"""Record the demonstration as a video that can be followed without sound.
+"""Record the scripted demonstration as a video that can be followed without sound.
 
-The recorded walkthrough (``docs/img/demo/walkthrough.mp4``, a shorter
-``walkthrough.gif`` for the README and a poster frame,
-``walkthrough-poster.png``) plays the scenario of ``docs/demo-runbook.md``
-through the real operator console on the demo bench (``examples/demo/lab.yaml``),
-the same way ``rehearse.py`` does, but paced for a viewer:
+This script plays the scenario of ``docs/demo-runbook.md`` through the real
+operator console on the demo bench (``examples/demo/lab.yaml``), the same way
+``rehearse.py`` does, but paced for a viewer, with the scripted stand-in of
+``script.py`` in place of the model.  It needs no model and no API key.  It
+writes an MP4, a shorter GIF and a poster frame (``walkthrough.mp4``,
+``walkthrough.gif``, ``walkthrough-poster.png``).
+
+The published walkthrough under ``docs/img/demo/`` is a different recording,
+in which Claude wrote the model's answers through a bridge that is not part of
+this repository ("The recorded walkthrough" in ``docs/demo-runbook.md``).
+This script does not make that recording, and it does not write over it unless
+``--out`` names that directory: by default its three files go to a directory
+of their own, beside the scratch directory.
+
+The steps of this recording:
 
 1. the scientist describes the manual dilution series in the chat (typed key by key);
 2. the model lists the instruments, writes a plan, checks it with a dry run and asks;
@@ -15,7 +25,7 @@ the same way ``rehearse.py`` does, but paced for a viewer:
 6. in a new chat, Modify hands the saved steps back, and the scientist asks for a change;
 7. the model changes the steps and checks them again; the change runs after approval.
 
-What is real and what is not: the model in the recording is the scripted
+What is real and what is not: the model in this recording is the scripted
 stand-in of ``script.py``, not Claude, and every instrument on the bench is
 simulated (100 times faster than real time).  The console, the safety
 pipeline, the approval card, the jobs and the saved file are the real labmux
@@ -32,10 +42,12 @@ instrument is simulated.") are put in a bar under the picture with ffmpeg
 after the recording.  The GIF is the same recording at half the width, four
 frames per second and 2.5 times the speed.
 
-Record it again from the top of the repository::
+Record it from the top of the repository::
 
-    .venv/bin/python examples/demo/record.py            # writes the three files to docs/img/demo/
-    .venv/bin/python examples/demo/record.py --work DIR # scratch files (the lab, the raw video) in DIR
+    .venv/bin/python examples/demo/record.py             # the files to /tmp/labmux-demo-recording-out
+    .venv/bin/python examples/demo/record.py --work DIR  # scratch files (the lab, the raw video) in DIR,
+                                                         # the files in DIR-out
+    .venv/bin/python examples/demo/record.py --out DIR   # the files in DIR
 
 It needs the ``web`` extra, Playwright with Chromium
 (``pip install playwright && python -m playwright install chromium``), and
@@ -100,7 +112,19 @@ GIF_SPEED = 2.5  # the GIF plays this many times faster than the MP4
 KEY_DELAY_MS = 28  # typing speed of the scientist
 WORD_DELAY_S = 0.025  # the scripted model's pause between words
 DEFAULT_WORK = Path("/tmp/labmux-demo-recording")
-OUT = HERE.parent.parent / "docs" / "img" / "demo"
+
+
+def default_out(work: Path) -> Path:
+    """Where the three files go without ``--out``: beside the scratch directory, ``<work>-out``.
+
+    Not inside it, which the next run empties, and not ``docs/img/demo/``: the published walkthrough
+    there is a different recording, which this script must not write over by accident.
+    """
+    work = work.resolve()
+    if not work.name:
+        raise SystemExit(f"--work {work} has no name to put an output directory beside; give --out.")
+    return work.with_name(f"{work.name}-out")
+
 
 #: The page zoom, as the browser zoom the runbook asks for would set it.  It goes on the body, not on
 #: the root element, so that the pointer below (a child of the root) is drawn where the mouse is.
@@ -201,6 +225,34 @@ TEXT_TOP_JS = """
 """
 
 
+#: The part of the window in which an element can be seen: the window, less what the boxes that
+#: scroll it (the conversation, the tray) cut off - [top, bottom] in pixels of the window.
+VISIBLE_SPAN_JS = """
+(el) => {
+  let top = 0, bottom = window.innerHeight;
+  for (let box = el.parentElement; box; box = box.parentElement) {
+    if (!/(auto|scroll|hidden)/.test(getComputedStyle(box).overflowY)) continue;
+    const r = box.getBoundingClientRect();
+    top = Math.max(top, r.top);
+    bottom = Math.min(bottom, r.bottom);
+  }
+  return [top, bottom];
+}
+"""
+
+
+#: Where an element begins and ends inside the box that scrolls it, in the box's own coordinates.
+CARD_EDGES_JS = """
+(el) => {
+  const box = el.closest(".transcript, .approval-cards");
+  const outer = box.getBoundingClientRect();
+  const zoom = box.offsetHeight ? outer.height / box.offsetHeight : 1;  // scrollTop is in unzoomed pixels
+  const own = el.getBoundingClientRect();
+  return [(own.top - outer.top) / zoom + box.scrollTop, (own.bottom - outer.top) / zoom + box.scrollTop];
+}
+"""
+
+
 @dataclass
 class Director:
     """Paces the recording for a viewer: moves the drawn pointer, types, scrolls, rests, and notes
@@ -260,11 +312,14 @@ class Director:
         return bottom
 
     async def point_at(self, target: Any) -> None:
-        """Bring ``target`` into view if it is not (the header covers the top of the window), and
-        move the pointer to its middle."""
+        """Bring ``target`` into view if it is not (the header covers the top of the window, and
+        the conversation and the tray scroll by themselves and cut off what is outside them), and
+        move the pointer to its middle.  A click on something cut off would make the browser
+        scroll it first - and an Approve button that has just moved does not take the press."""
         box = await target.bounding_box()
-        viewport = self.page.viewport_size
-        if box is None or box["y"] < await self.header() or box["y"] + box["height"] > viewport["height"]:
+        top, bottom = await target.evaluate(f"el => ({VISIBLE_SPAN_JS})(el)")
+        top = max(top, await self.header())
+        if box is None or box["y"] < top or box["y"] + box["height"] > bottom:
             await self.reveal(target)
             box = await target.bounding_box()
         assert box is not None
@@ -288,15 +343,6 @@ class Director:
         await target.press("End")
         await target.press_sequentially(text, delay=KEY_DELAY_MS)
 
-    async def scroll_page(self, to: float, seconds: float) -> None:
-        """Scroll the page so that its point ``to`` is at the top of the window."""
-        await self.page.evaluate(f"([to, ms]) => ({SCROLL_JS})(null, to, ms)", [to, seconds * 1000])
-
-    async def page_top(self, target: Any) -> float:
-        """Where ``target`` begins on the page, in pixels of the window."""
-        top: float = await target.evaluate("el => el.getBoundingClientRect().top + window.scrollY")
-        return top
-
     async def show_in_chat(self, needle: str, seconds: float = 0.9, rest: float = 0.0) -> None:
         """Scroll the conversation so that the last ``needle`` in it is at the top, then rest."""
         transcript = self.page.locator("#chat-body .transcript")
@@ -314,9 +360,8 @@ class Director:
         await transcript.evaluate(f"(box, ms) => ({SCROLL_JS})(box, box.scrollHeight, ms)", seconds * 1000)
 
     async def show_chat(self) -> None:
-        """Scroll the page so that the chat panel starts right under the header."""
-        top = await self.page_top(self.page.locator("#chat"))
-        await self.scroll_page(top - await self.header() - 8, 0.8)
+        """Bring the conversation into view: nothing to do, it fills the middle of the window and
+        scrolls inside it (see :meth:`show_in_chat`)."""
 
     async def read_card(self, title: str, seconds: float) -> None:
         """Show the approval card for ``title`` from its top, then scroll slowly to its bottom,
@@ -326,11 +371,17 @@ class Director:
         card = self.page.locator("article.card", has_text=title)
         await expect(card).to_be_visible(timeout=30_000)
         await self.settle(card)
-        await self.scroll_page(await self.page_top(card) - await self.header() - 8, 0.8)
+        # The card is in the conversation (under the tool call that asked) or in the tray above the
+        # message box; either scrolls by itself, not the page.
+        box = self.page.locator("#chat-body .transcript, #approval-cards").filter(has=card)
+        top: float = await card.evaluate(f"el => ({CARD_EDGES_JS})(el)[0]")
+        await box.evaluate(f"(box, [to, ms]) => ({SCROLL_JS})(box, to, ms)", [max(0.0, top - 10), 800])
         await self.rest(2.0)
-        bottom: float = await card.evaluate("el => el.getBoundingClientRect().bottom + window.scrollY")
-        viewport = self.page.viewport_size
-        await self.scroll_page(bottom - viewport["height"] + 12, seconds)
+        bottom: float = await card.evaluate(f"el => ({CARD_EDGES_JS})(el)[1]")
+        height: float = await box.evaluate("box => box.clientHeight")
+        await box.evaluate(
+            f"(box, [to, ms]) => ({SCROLL_JS})(box, to, ms)", [bottom - height + 12, seconds * 1000]
+        )
         await self.rest(1.0)
         boxes = card.locator("input[type=checkbox]")
         for index in range(await boxes.count()):
@@ -397,7 +448,7 @@ async def _play(page: Any, director: Director) -> None:
     await director.type(composer, YES)
     await director.rest(0.5)
     await director.click(send)
-    await director.read_card(PROTOCOL_NAME, seconds=9.0)
+    await director.read_card(PROTOCOL_NAME, seconds=12.0)
 
     # 4. The run and the report.
     director.mark(STEPS[3])
@@ -449,7 +500,7 @@ async def _play(page: Any, director: Director) -> None:
     await director.type(composer, YES)
     await director.rest(0.4)
     await director.click(send)
-    await director.read_card(SECOND_NAME, seconds=6.5)
+    await director.read_card(SECOND_NAME, seconds=8.0)
     await director.show_chat()
     await director.chat_to_bottom()
     await expect(chat).to_contain_text("replace the old one).", timeout=60_000)
@@ -514,6 +565,13 @@ async def record(work: Path) -> Take:
                 await page.get_by_label("Your name").fill(OPERATOR)
                 await page.get_by_role("button", name="Sign in").click()
                 await expect(page.locator("#connection")).to_have_text("live")
+                # The Lab panel (devices, activity, audit log) is folded with its own button, as the
+                # runbook asks: at 1280 x 720 and this zoom it would take a third of the width that
+                # the conversation - the plan, the approval card, the readings - needs.  The header
+                # with the emergency stop and the SIMULATED banner stays as it is.
+                lab_button = page.locator("#toggle-lab")
+                if await lab_button.get_attribute("aria-expanded") == "true":
+                    await lab_button.click()
                 await page.mouse.move(director.x, director.y)
                 await asyncio.sleep(1.0)
                 begin = director.now()
@@ -652,11 +710,17 @@ def main() -> None:
         default=DEFAULT_WORK,
         help="scratch directory (emptied first if this script made it)",
     )
-    parser.add_argument("--out", type=Path, default=OUT, help="where the MP4, the GIF and the poster go")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help=f"where the MP4, the GIF and the poster go (default: beside --work, {default_out(DEFAULT_WORK)})",
+    )
     ns = parser.parse_args()
+    out = ns.out if ns.out is not None else default_out(ns.work)
     _check_tools()
     take = asyncio.run(record(ns.work))
-    files = encode(take, ns.work, ns.out)
+    files = encode(take, ns.work, out)
     print(f"Recorded {take.end - take.begin:.1f} s. Steps begin at (seconds into the video):")
     for caption, t in take.marks:
         print(f"  {t - take.begin:6.1f}  {caption}")

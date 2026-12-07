@@ -13,6 +13,7 @@ otherwise.
 | [`scripting/`](scripting/README.md) | operating a lab from a Python script, with no model |
 | [`plugin-package/`](plugin-package/README.md) | an installable package that adds one plugin to each of labmux's six plugin groups |
 | [`mcp/`](mcp/README.md) | configuration for MCP clients, and a script that connects to labmux as an MCP client |
+| [`browser/`](browser/README.md) | the demonstration as one web page: labmux under Pyodide in the browser, with its console, the demo bench and a chat with Claude |
 
 ## Where the examples keep their state
 
@@ -194,3 +195,32 @@ lab: Full simulated bench; emergency stop engaged: False; devices: 28
 
 How to set up each client, and what a client can and cannot approve: [mcp.md](../docs/mcp.md) and
 [mcp/README.md](mcp/README.md).
+
+## In a web page: `browser/`
+
+A static page that runs labmux's own Python code in the browser (Pyodide 0.29.0, shipped with the
+page), with the operator console, the simulated demo bench (`demo/lab.yaml`) and a chat in which
+Claude works through labmux's agent loop. It is built in two forms: a claude.ai artifact, where the
+chat runs on the viewer's own Claude account, and a website for GitHub Pages, where the visitor enters
+their own Anthropic API key. Building it needs the Pyodide files it downloads and, for the website,
+Node 22 and npm:
+
+```bash
+python examples/browser/tools/fetch_runtime.py
+```
+
+```bash
+python examples/browser/build.py --target artifact
+```
+
+It writes the page to `examples/browser/site/` (about 34 MB, ignored by git) and lists each file with
+its size; `--target web` writes the website to `examples/browser/site-web/`.
+
+Its tests (Playwright with Chromium; about eight minutes) are not part of `python -m pytest tests`:
+
+```bash
+python -m pytest examples/browser/tests -q
+```
+
+Where to try it, what is sent where and what has been tried: [docs/browser-demo.md](../docs/browser-demo.md).
+The page's own description, file by file: [browser/README.md](browser/README.md).
