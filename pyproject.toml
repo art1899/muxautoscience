@@ -1,0 +1,140 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "labmux"
+dynamic = ["version"]
+description = "One standard, safety-first interface between laboratory hardware and AI models such as Claude."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "The labmux contributors" }]
+keywords = [
+  "laboratory automation", "lab automation", "instrument control", "MCP",
+  "model context protocol", "Claude", "LLM", "agents", "self-driving lab", "SiLA",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering",
+  "Topic :: System :: Hardware :: Hardware Drivers",
+  "Framework :: AsyncIO",
+  "Typing :: Typed",
+]
+dependencies = [
+  # Older releases drop the extra keys of a driver result and raise a raw TypeError for a range on a
+  # list: tests/test_contract.py and tests/test_device.py fail with 2.7 to 2.11.7, pass with 2.12.5.
+  "pydantic>=2.12,<3",
+  # The floors below are the versions the CI job "lowest declared versions" installs and tests.
+  "jsonschema>=4.25",
+  "PyYAML>=6.0",
+  "typing_extensions>=4.7",
+]
+
+[project.optional-dependencies]
+# Front ends
+mcp = ["mcp>=2.3,<3", "anyio>=4"]  # labmux.mcp_server imports anyio itself
+chat = ["anthropic>=2.17,<3"]
+# starlette 0.40.0 and 0.41.0 import 'multipart', which warns (PendingDeprecationWarning) with the
+# python-multipart that mcp pulls in; 0.41.1 imports python_multipart but is yanked.
+web = ["starlette>=0.41.2", "uvicorn>=0.31.1"]
+# Transports
+serial = ["pyserial>=3.5"]
+visa = ["pyvisa>=1.15", "pyvisa-py>=0.7"]  # 1.15: what the VISA tests' simulator (pyvisa-sim 0.7.1) needs
+# Before 2.16.1 a redirect to an invalid Location raises inside the client, also when redirects are
+# not followed: the transport could neither return the response nor say what was wrong with it.
+http = ["httpx2>=2.16.1"]
+# Bridges to other ecosystems (experimental)
+sila = ["unitelabs-sila>=0.14.2,<0.15"]
+pylabrobot = ["pylabrobot>=0.2.2,<0.3"]
+# Everything a typical installation uses
+all = ["labmux[mcp,chat,web,serial,http]"]
+# Browser tests of the operator console (also needs: python -m playwright install chromium)
+e2e = ["playwright>=1.40"]
+dev = [
+  "labmux[all,visa,sila,pylabrobot]",
+  "pyvisa-sim>=0.7.1",  # the simulator of the VISA tests: 0.6.0 fails five of them, 0.7.0 hangs
+  "cryptography>=43",  # TLS tests of the HTTP transport and the SiLA 2 bridge
+  "pytest>=8",
+  "anyio>=4",
+  "ruff>=0.6",
+  "mypy>=1.11",
+  "types-PyYAML",
+  "types-jsonschema",
+]
+
+[project.scripts]
+labmux = "labmux.cli:main"
+
+[tool.hatch.version]
+path = "src/labmux/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/labmux"]
+
+[tool.hatch.build.targets.sdist]
+# Everything the tests and the shipped documents need: the suite passes from an unpacked sdist.
+include = [
+  "src", "tests", "docs", "examples", "scripts",
+  "README.md", "LICENSE", "NOTICE", "SAFETY.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+  "CODE_OF_CONDUCT.md", "CITATION.cff",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Tests marked hardware drive a real instrument; they run only when asked for: pytest -m hardware.
+addopts = "-ra --strict-markers --strict-config -m 'not hardware'"
+xfail_strict = true
+filterwarnings = ["error"]
+markers = [
+  "hardware: needs a real instrument attached; deselected unless asked for with -m hardware (never run in CI)",
+  "e2e: drives the operator console in a real browser (needs Playwright with Chromium)",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+  "E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "ASYNC", "PT", "C4", "PIE", "RET", "TID",
+  "D101", "D103",  # every public class and function of the package has a docstring
+]
+ignore = [
+  "E501",    # line length is handled by the formatter where it can be
+  "RET504",  # naming a value before returning it is often clearer
+  "RET505",
+  "SIM108",
+  "RUF012",  # class-level mappings on drivers are read-only by convention
+  "ASYNC109", # explicit timeout_s parameters are part of the transport API
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011", "N802", "N806", "PT018", "PT011", "PT012", "RUF043", "ASYNC110", "ASYNC240", "D101", "D103"]
+"examples/**" = ["D101", "D103"]
+"scripts/**" = ["D101", "D103"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+files = ["src/labmux"]
+
+[[tool.mypy.overrides]]
+module = ["serial.*", "serial_asyncio.*", "pyvisa.*", "uvicorn.*", "sila.*", "pylabrobot.*"]
+ignore_missing_imports = true
+
+# Capability classes are declarations: signatures and docstrings, no bodies.
+[[tool.mypy.overrides]]
+module = ["labmux.capabilities.*"]
+disable_error_code = ["empty-body"]

@@ -1,0 +1,168 @@
+# labmux-driver
+# A generic SCPI DC power supply with one output.
+#
+# Written from the SCPI / IEEE 488.2 conventions (SCPI-99, libscpi) and tested
+# against an emulator only.  Real supplies differ in details: compare every
+# line marked "VERIFY" with your instrument's programming manual, then run
+#   labmux check --driver scpi_power_supply.yaml
+# and finally the instrument itself with nothing connected to the output.
+labmux_driver: 1
+driver: scpi.power_supply
+vendor: Generic
+model: SCPI DC power supply (one output)
+description: >-
+  A programmable DC power supply with one output, driven with standard SCPI
+  commands (VOLT, CURR, OUTP, MEAS:VOLT?, MEAS:CURR?, SYST:ERR?). Written from
+  the SCPI conventions and tested against an emulator only; it has not been run
+  against a real instrument, so supervise it closely on first use.
+maturity: experimental
+
+transport:
+  kind: stream
+  types: [tcp, visa, serial]
+  defaults:
+    port: 5025                  # SCPI over a raw TCP socket (IANA "scpi-raw")
+    write_termination: "\n"     # one program message per line, LF terminated
+    read_termination: "\n"
+    timeout_s: 2
+  # Characters that may never come from a parameter: a line break or ';' would
+  # start a second SCPI message, '"' would end a quoted string.
+  forbidden_in_values: "\r\n;\""
+  # SCPI answers only headers that end in '?'; reading after anything else
+  # would wait for a reply that never comes.  The loader enforces this.
+  queries_end_with: "?"
+
+# What labmux did since connecting.  enable_output is refused until
+# set_output has been called, so that setpoints left in the instrument by an
+# earlier user never reach a load unseen (the power_supply capability asks for this).
+state:
+  setpoints_given: false
+
+identify:
+  query: "*IDN?"
+  # <manufacturer>,<model>,<serial>,<firmware>; firmware takes the rest of the line.
+  parse: "{vendor},{model},{serial},{firmware}"
+  # No *RST and no *CLS on connect: either would silently change a running
+  # instrument.  Pin the exact instrument with 'identity:' in the lab configuration.
+
+errors:
+  # SCPI set commands never answer; failures are queued.  After every command
+  # that acts (and after stop) labmux reads SYST:ERR? until the queue is empty.
+  after_command:
+    query: "SYST:ERR?"
+    # e.g. -222,"Data out of range" ; Keysight writes +0,"No error"
+    parse: '{code:d},"{text}"'
+    empty_when: code == 0
+    max_reads: 10
+    message: "the supply reported SCPI error {code}: {text}"
+
+capabilities: [power_supply]
+
+commands:
+  set_output:
+    steps:
+      # VERIFY against your manual: most supplies accept VOLT and CURR at the
+      # root (short for SOUR:VOLT / SOUR:CURR); some need INST:SEL first.
+      - send: "VOLT {voltage_v:.4f}"
+      - send: "CURR {current_limit_a:.4f}"
+      # Kept only when the whole command succeeded, error queue included: a
+      # rejected value leaves setpoints_given as it was.
+      - set: {setpoints_given: true}
+  enable_output:
+    require:
+      - when: setpoints_given
+        message: >-
+          call set_output first: the output would otherwise be switched on at
+          whatever setpoints were left in the supply
+    send: "OUTP ON"
+  disable_output:
+    send: "OUTP OFF"
+
+properties:
+  output_enabled:
+    query: "OUTP?"
+    parse: "{value:w}"
+    map: {"0": false, "1": true, "OFF": false, "ON": true}
+  # SCPI answers 9.91E37 ("not a number") when there is nothing to measure;
+  # labmux refuses numbers that large, so that is an error, never a reading.
+  output_voltage_v:
+    query: "MEAS:VOLT?"
+  output_current_a:
+    query: "MEAS:CURR?"
+  target_voltage_v:
+    query: "VOLT?"
+  current_limit_a:
+    query: "CURR?"
+
+stop:
+  - send: "OUTP OFF"
+
+limits:
+  # VERIFY against your instrument: narrow these to the rating of YOUR output.
+  # The capability accepts +-100 kV; 0-60 V stays below the hazardous-voltage
+  # threshold.  A lab configuration can narrow further, never widen.
+  set_output:
+    voltage_v: {min: 0, max: 60}
+    current_limit_a: {min: 0, max: 10}
+
+checks:
+  - identify: true
+    exchange: [["*IDN?", "ACME Instruments,PS-3005,SN1234,1.2.3"]]
+    value: {vendor: ACME Instruments, model: PS-3005, serial: SN1234, firmware: 1.2.3}
+  - call: set_output
+    params: {voltage_v: 12.5, current_limit_a: 0.5}
+    exchange:
+      - ["VOLT 12.5000", null]
+      - ["CURR 0.5000", null]
+      - ["SYST:ERR?", '0,"No error"']
+  - call: set_output       # the supply rejects a value: the call fails, the output goes off
+    params: {voltage_v: 12.5, current_limit_a: 0.5}
+    exchange:
+      - ["VOLT 12.5000", null]
+      - ["CURR 0.5000", null]
+      - ["SYST:ERR?", '-222,"Data out of range"']
+      - ["SYST:ERR?", '+0,"No error"']
+      - ["OUTP OFF", null]
+      - ["SYST:ERR?", '0,"No error"']
+    error: "SCPI error -222: Data out of range"
+    state_after: {setpoints_given: false}   # so enable_output stays refused
+  - call: enable_output    # refused before anything is sent
+    exchange: []
+    error: "call set_output first"
+  - call: enable_output
+    state: {setpoints_given: true}
+    exchange:
+      - ["OUTP ON", null]
+      - ["SYST:ERR?", '0,"No error"']
+  - call: disable_output
+    exchange:
+      - ["OUTP OFF", null]
+      - ["SYST:ERR?", '0,"No error"']
+  - stop: true
+    exchange:
+      - ["OUTP OFF", null]
+      - ["SYST:ERR?", '0,"No error"']
+  - read: output_enabled
+    exchange: [["OUTP?", "1"]]
+    value: true
+  - read: output_enabled
+    exchange: [["OUTP?", "OFF"]]
+    value: false
+  - read: output_voltage_v
+    exchange: [["MEAS:VOLT?", "+1.24980000E+01"]]
+    value: 12.498
+  - read: output_current_a
+    exchange: [["MEAS:CURR?", "0.1023"]]
+    value: 0.1023
+  - read: target_voltage_v
+    exchange: [["VOLT?", "12.500"]]
+    value: 12.5
+  - read: current_limit_a
+    exchange: [["CURR?", "0.500"]]
+    value: 0.5
+  - read: output_voltage_v  # 9.91E37 is SCPI's "not a number": an error, never a reading
+    exchange: [["MEAS:VOLT?", "9.91E37"]]
+    error: "holds no usable number"
+  - read: output_voltage_v  # a garbled reply is an error, never a number
+    exchange: [["MEAS:VOLT?", "OVP TRIPPED"]]
+    error: "expects '{value:f}'"

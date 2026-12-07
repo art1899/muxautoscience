@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Feature xmlns="http://www.sila-standard.org" SiLA2Version="1.0" FeatureVersion="1.0" Originator="org.labmux" Category="tests">
+  <Identifier>ShakerController</Identifier>
+  <DisplayName>Shaker Controller</DisplayName>
+  <Description>Starts and stops an orbital shaker. Written for the labmux test-suite.</Description>
+  <Command>
+    <Identifier>StartShaking</Identifier>
+    <DisplayName>Start Shaking</DisplayName>
+    <Description>Start shaking at the given speed until StopShaking is called.</Description>
+    <Observable>No</Observable>
+    <Parameter>
+      <Identifier>Speed</Identifier>
+      <DisplayName>Speed</DisplayName>
+      <Description>Shaking speed.</Description>
+      <DataType>
+        <Constrained>
+          <DataType><Basic>Integer</Basic></DataType>
+          <Constraints>
+            <MinimalInclusive>100</MinimalInclusive>
+            <MaximalInclusive>3000</MaximalInclusive>
+            <Unit>
+              <Label>rpm</Label>
+              <Factor>0.016666666666666666</Factor>
+              <Offset>0</Offset>
+              <UnitComponent><SIUnit>Second</SIUnit><Exponent>-1</Exponent></UnitComponent>
+            </Unit>
+          </Constraints>
+        </Constrained>
+      </DataType>
+    </Parameter>
+    <Response>
+      <Identifier>AcceptedSpeed</Identifier>
+      <DisplayName>Accepted Speed</DisplayName>
+      <Description>The speed the shaker will run at.</Description>
+      <DataType><Basic>Integer</Basic></DataType>
+    </Response>
+    <DefinedExecutionErrors>
+      <Identifier>LidOpen</Identifier>
+    </DefinedExecutionErrors>
+  </Command>
+  <Command>
+    <Identifier>StopShaking</Identifier>
+    <DisplayName>Stop Shaking</DisplayName>
+    <Description>Stop shaking. Does nothing if the shaker is at rest.</Description>
+    <Observable>No</Observable>
+  </Command>
+  <Property>
+    <Identifier>CurrentSpeed</Identifier>
+    <DisplayName>Current Speed</DisplayName>
+    <Description>The speed the shaker runs at, 0 at rest.</Description>
+    <Observable>No</Observable>
+    <DataType>
+      <Constrained>
+        <DataType><Basic>Integer</Basic></DataType>
+        <Constraints>
+          <Unit>
+            <Label>rpm</Label>
+            <Factor>0.016666666666666666</Factor>
+            <Offset>0</Offset>
+            <UnitComponent><SIUnit>Second</SIUnit><Exponent>-1</Exponent></UnitComponent>
+          </Unit>
+        </Constraints>
+      </Constrained>
+    </DataType>
+  </Property>
+  <Property>
+    <Identifier>LidState</Identifier>
+    <DisplayName>Lid State</DisplayName>
+    <Description>Whether the lid is open or closed.</Description>
+    <Observable>Yes</Observable>
+    <DataType>
+      <Constrained>
+        <DataType><Basic>String</Basic></DataType>
+        <Constraints><Set><Value>Open</Value><Value>Closed</Value></Set></Constraints>
+      </Constrained>
+    </DataType>
+  </Property>
+  <DefinedExecutionError>
+    <Identifier>LidOpen</Identifier>
+    <DisplayName>Lid Open</DisplayName>
+    <Description>The lid is open; close it before shaking.</Description>
+  </DefinedExecutionError>
+</Feature>

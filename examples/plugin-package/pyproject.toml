@@ -1,0 +1,67 @@
+# An example of a third-party package that extends labmux.  Nothing in labmux
+# names this package: installing it is what makes its plugins available.
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "acme-labmux"
+version = "0.1.0"
+description = "Example labmux plugins: a UV chamber capability, its simulator, a driver, a safety rule, a transport and a model backend."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["labmux>=0.1,<0.2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "anyio>=4"]
+
+# Entry points: one table per labmux plugin group.  The key is the name a lab
+# configuration uses, the value is 'module:attribute'.
+[project.entry-points."labmux.capabilities"]
+acme_uv_exposure = "acme_labmux.capability:AcmeUvExposure"
+
+[project.entry-points."labmux.simulators"]
+acme_uv_exposure = "acme_labmux.sim:SimAcmeUvExposure"
+
+[project.entry-points."labmux.drivers"]
+"acme.uv_chamber" = "acme_labmux.driver:AcmeUvChamber"
+
+[project.entry-points."labmux.safety_rules"]
+"acme.uv_exposure_limit" = "acme_labmux.rules:UvExposureLimit"
+
+[project.entry-points."labmux.transports"]
+"acme.pipe" = "acme_labmux.transport:PipeTransport"
+
+[project.entry-points."labmux.backends"]
+"acme.status" = "acme_labmux.backend:StatusBackend"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/acme_labmux"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "ASYNC", "PT", "C4", "PIE", "RET", "TID"]
+ignore = ["E501", "RET504", "RUF012"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["labmux"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src", "tests"]
+
+# Capability methods are declarations: a signature and a docstring, no body.
+[[tool.mypy.overrides]]
+module = ["acme_labmux.capability"]
+disable_error_code = ["empty-body"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]

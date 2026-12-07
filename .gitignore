@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# labmux run-time state (emergency-stop latch, audit logs) - never commit a lab's records
+.labmux/
+.labmux-*/
+lab-state/
+*.audit.jsonl
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# The demonstration lab of the dev container (.devcontainer/): its copy of the bench, state and saved automations
+demo/

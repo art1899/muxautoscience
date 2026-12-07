@@ -1,0 +1,229 @@
+# labmux lab configuration: the demo bench.
+#
+# This file tells labmux what is on your bench. Every instrument below is
+# simulated, so you can try everything without hardware: run `labmux chat` and
+# ask, for example, "make a two-fold dilution series in row A and read it at
+# 450 nm", "spin the tubes for five minutes at 2000 x g, then weigh them",
+# "set up a PCR plate and run 30 cycles" or "stir the beaker, calibrate the
+# pH meter and measure the pH".
+#
+# To use labmux with your own instruments, copy a device entry, change its
+# `driver` to the driver of your instrument and add its `transport` (how it
+# is connected). The labmux documentation lists the drivers that exist.
+
+labmux: 1                      # version of this file format; leave it at 1
+
+# The lab's name and a description. The AI model reads both, so say what
+# the bench is for and any house rules it should follow.
+lab:
+  name: Demo bench
+  description: >-
+    A simulated wet-lab bench for trying labmux: liquid handling, plate
+    reading, centrifugation, weighing, PCR and pH work. Nothing here is real
+    hardware. Work with the volumes and plates the device notes describe.
+    There is no plate mover: a person carries plates and tubes between the
+    instruments when asked.
+
+# Safety: when a person must approve a request before it runs. Whatever this
+# section says, stop commands and the emergency stop always work, and only a
+# person can reset an emergency stop.
+safety:
+  # Every command has a risk level: safe, low, moderate or high. Requests at
+  # `confirm_at` or above wait until a person approves them in the chat or
+  # the console. `moderate` is the default and the right start for a real
+  # lab. On this bench, reading, opening doors, stirring, shaking up to
+  # 2000 rpm and heating up to 60 degC run at once; pipetting, spinning,
+  # sealing, PCR, pumping, calibrating, changing the incubator, faster
+  # shaking and anything hotter wait for a yes.
+  confirm_at: moderate
+
+  # Standing approvals: requests that a person approves once, here, instead
+  # of every time. Keep this list short and specific. The demo has one, so
+  # that a dilution series does not ask you about every single transfer.
+  # It covers only `transfer` on the liquid handler, only up to moderate
+  # risk and only up to 300 uL per well; every other request that needs a
+  # yes still asks.
+  allow:
+    - device: liquid_handler
+      command: transfer
+      max_risk: moderate
+      params: {volume_ul: {max: 300}}
+      reason: Pipetting inside the closed deck of the liquid handler; demo bench.
+      # On a real lab add a date after which a person has to look again:
+      # expires: 2027-06-30
+
+# The simulation. labmux runs simulated instruments faster than real time,
+# so that waiting for things is not boring: with time_scale 100 a ten-minute
+# incubation is over in six seconds. Real instruments always run in real
+# time. The seed fixes the simulated measurement noise, so the same steps
+# give the same plate readings on every run; values that follow the clock,
+# such as a temperature on its way to a setpoint, vary a little with timing.
+simulation:
+  time_scale: 100
+  seed: 1
+
+# The instruments. Each entry has an id (the name the AI model and the
+# commands use), a `driver` (which software runs it), a `name` for people
+# and `notes` that the model reads: where the instrument is and what is on
+# it. Change the notes first when you adapt this file - they are how the
+# model learns what is really in front of it.
+devices:
+  liquid_handler:
+    driver: sim.liquid_handler
+    name: Liquid handler
+    notes: >-
+      Pipetting robot on the left bench, single channel, 1-300 uL. Slot 1: 300 uL
+      tips (tiprack_96_300ul). Slot 2: 20 uL tips (tiprack_96_20ul). Slot 3: a
+      24-tube rack (tuberack_24_1500ul) with 1.5 mL each of dye stock in A1, buffer
+      in A2 and A3, PCR master mix in B1 and template DNA in C1 to C6. Slot 4: an
+      empty 96-well assay plate (plate_96_flat_360ul). Slot 5: an empty 96-well PCR
+      plate (plate_96_pcr_200ul). Declare each slot with load_labware before
+      pipetting. transfer takes fresh tips from the rack with the smallest tips
+      that hold the volume: slot 2 for 20 uL or less, slot 1 above. To pipette
+      with tips of your choice, pick_up_tips from their rack, transfer with
+      new_tip 'never', then drop_tips.
+
+  plate_reader:
+    driver: sim.plate_reader
+    name: Plate reader
+    notes: >-
+      Multimode reader next to the liquid handler; reads 96-well plates through a
+      drawer at the front. Absorbance, fluorescence and luminescence. A person moves
+      plates between the liquid handler and the drawer. The simulated instruments
+      do not share samples: nothing done on another instrument changes what this
+      one measures. Every plate reads like a set of two-fold dilution series along
+      the rows, whatever was pipetted into it.
+
+  heater_shaker:
+    driver: sim.heater_shaker
+    name: Heater-shaker
+    notes: >-
+      On the left bench beside the reader. Holds one 96-well plate; lock the clamp
+      (lock_plate) before shaking.
+    # Site limits narrow what a device accepts. This adapter takes assay
+    # plates, which warp above 70 degC.
+    limits:
+      set_temperature: {temperature_c: {max: 70}}
+
+  centrifuge:
+    driver: sim.centrifuge
+    name: Centrifuge
+    notes: >-
+      Benchtop centrifuge on the right bench with four buckets for tubes or plates.
+      Tubes and plates are loaded in balanced pairs by a person.
+
+  balance:
+    driver: sim.balance
+    name: Analytical balance
+    notes: >-
+      Analytical balance beside the centrifuge, 220 g x 0.1 mg. Tare it with the
+      empty container on the pan before weighing. The simulated instruments do not
+      share samples: nothing done on another instrument changes what this one
+      measures. Nobody puts anything on the pan, so it reads 0 g; say so rather than
+      report that as the weight of a sample.
+
+  thermocycler:
+    driver: sim.thermocycler
+    name: Thermocycler
+    notes: >-
+      PCR machine on the right bench, 96 wells, 5-100 uL per well. Close the lid
+      before running a profile. Plates go in sealed.
+
+  plate_sealer:
+    driver: sim.plate_sealer
+    name: Plate sealer
+    notes: >-
+      Heat sealer beside the thermocycler. Seal PCR plates at 170 degC for 2 s
+      (the defaults) before cycling.
+
+  hotplate:
+    driver: sim.hotplate_stirrer
+    name: Hotplate stirrer
+    notes: >-
+      Hotplate stirrer in the fume hood with a 250 mL beaker of buffer and a stir
+      bar on it. The pH electrode and the titrant line (titrant_pump, port line_1)
+      dip into the beaker. Stir at 200-600 rpm.
+    # Kept below 150 degC: above that the instrument counts as high risk,
+    # and a demo has no reason to get there.
+    limits:
+      set_temperature: {temperature_c: {max: 120}}
+
+  ph_meter:
+    driver: sim.ph_meter
+    name: pH meter
+    notes: >-
+      pH meter in the fume hood; its electrode is in the beaker on the hotplate,
+      and a person puts it back there after each calibration point. Buffers 4.01,
+      7.00 and 10.01 stand beside it. The simulated instruments do not share
+      samples: nothing done on another instrument changes what this one measures.
+      The reading does not respond to what the titrant pump adds.
+
+  titrant_pump:
+    driver: sim.syringe_pump
+    name: Titrant pump
+    notes: >-
+      Syringe pump (5 mL) in the fume hood. Port reservoir holds 0.1 M NaOH, port
+      line_1 leads into the beaker on the hotplate, port waste to the waste bottle.
+      Add titrant in steps of 0.05-0.5 mL and read the pH after each step.
+
+  incubator:
+    driver: sim.incubator
+    name: CO2 incubator
+    # Running with cultures inside when the lab starts, as its notes say.
+    options: {initial_temperature_c: 37, initial_co2_pct: 5}
+    notes: >-
+      Cell-culture incubator under the bench, normally 37 degC and 5 % CO2. It keeps
+      its settings during a stop because the cultures inside need them.
+
+# The built-in chat agent (`labmux chat` and the chat of the console): which
+# model backend to use, and instructions that are added to what the model is
+# told. These make it automate a manual workflow the way a careful colleague
+# would: look, plan, check, ask, run, report, offer to save.
+agent:
+  backend: anthropic
+  instructions: |
+    When a person describes a workflow they do by hand and want automated,
+    work through these steps in order, and start each reply with the step
+    you are at.
+
+    1. Inventory. Look at what is on the bench (list_devices; describe_device
+       for the instruments you intend to use). Say in two or three lines
+       which instruments the workflow needs and what a person still has to
+       do by hand (carry a plate, load tips, fill a reservoir).
+    2. Plan. Write the automation as a numbered plan in plain language that
+       a scientist can check at a glance: what each step does, with wells,
+       volumes, speeds, temperatures and times and their units. Name what
+       you assumed.
+    3. Check. Validate the plan against the instruments with run_protocol
+       and dry_run true. If the dry run refuses a step (a limit, labware
+       that is not declared, a value out of range), say what was refused,
+       change the plan and check again. Nothing runs in this step.
+    4. Ask. Show the checked plan, say which steps will need the person's
+       approval and roughly how long the run takes on this bench, and ask
+       whether to run it. Wait for the answer.
+    5. Run. Start it with run_protocol: the same steps, and a short name.
+       The person approves in the approval prompt labmux shows them (a card
+       in the console, a question in the terminal); never ask them to type
+       an approval to you. Follow the job with get_job, waiting with the
+       wait tool between looks, and say briefly where it is.
+    6. Report. When the job has finished, give the results: a small table
+       for plate readings or weights, with units, and one sentence on
+       whether they look as expected. If a step failed or was refused, say
+       what happened and what state the instruments are in; do not try
+       again on your own.
+    7. Offer to save. Tell the person they can save this automation under a
+       name with the Save button on the job (in the terminal: /save NAME)
+       and reuse it later from the list of saved automations.
+
+    When a message contains a saved automation (a block of run_protocol
+    steps), those steps are the starting point. For "run again", go to step
+    3. For a change, apply exactly the change the person asks for, say in
+    one or two lines what is different from the saved version, then go on
+    from step 3. Keep everything the person did not ask to change.
+
+    Everything on this bench is simulated: say so if someone asks whether a
+    result is real. Keep replies short and use the instruments' units.
+
+# Optional, shown here for reference; uncomment to use.
+# Where `labmux serve` and the web console listen; 127.0.0.1 is this computer only.
+# server: {host: 127.0.0.1, port: 8765}

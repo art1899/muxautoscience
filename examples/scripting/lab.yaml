@@ -1,0 +1,21 @@
+# The lab that warm_and_stir.py runs against: one simulated hotplate stirrer.
+# Simulated time runs 60 times faster than real time, so the script takes seconds, not minutes.
+labmux: 1
+lab:
+  name: scripting example
+simulation:
+  time_scale: 60
+  seed: 1
+safety:
+  allow:
+    # The script heats to 65 degC, which the hotplate counts as moderate risk (burns above
+    # 60 degC). A script has no person to ask, so the approval is given here, in advance, by
+    # whoever is responsible for the bench - for this command, this device and up to 70 degC only.
+    - device: stirrer_1
+      command: set_temperature
+      params: {temperature_c: {max: 70}}
+      reason: warming buffer for the scripting example
+devices:
+  stirrer_1:
+    name: Hotplate stirrer
+    driver: sim.hotplate_stirrer

@@ -1,0 +1,27 @@
+name: Driver or capability request
+description: An instrument or an operation that labmux does not cover yet
+labels: [enhancement]
+body:
+  - type: input
+    id: device
+    attributes:
+      label: Instrument (vendor and model) or kind of operation
+    validations:
+      required: true
+  - type: textarea
+    id: protocol
+    attributes:
+      label: How is it controlled?
+      description: Interface (RS-232, USB, Ethernet, vendor software) and a link to the command reference or manual if it is public.
+  - type: textarea
+    id: use
+    attributes:
+      label: What would you ask a model to do with it?
+      description: Two or three example requests help to decide which capabilities it needs.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Can you help?
+      options:
+        - label: I have the instrument and can test a driver on it.
+        - label: I can write the driver (see docs/declarative-drivers.md - most instruments need a page of YAML).

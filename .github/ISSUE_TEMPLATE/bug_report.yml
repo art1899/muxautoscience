@@ -1,0 +1,50 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If an instrument did something it should not have, or failed to stop, use the **Safety defect** form instead.
+        If this is a security vulnerability, do not open an issue: see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest lab.yaml and the commands or chat messages that show it. Simulated devices are ideal.
+      render: yaml
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: labmux version, Python version, operating system
+      placeholder: "labmux 0.1.0, Python 3.13, Ubuntu 24.04"
+    validations:
+      required: true
+  - type: dropdown
+    id: frontend
+    attributes:
+      label: How were you using labmux?
+      options:
+        - labmux chat (terminal)
+        - labmux serve (web console / browser chat)
+        - MCP server with Claude Desktop
+        - MCP server with Claude Code
+        - MCP server with another client
+        - Python API
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output, error message and hint
+      description: Remove tokens and anything private first.
+      render: text

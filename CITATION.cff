@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use labmux in work that you publish, please cite it as below."
+title: "labmux: a standard, safety-first interface between laboratory hardware and AI models"
+type: software
+authors:
+  - name: "The labmux contributors"
+license: Apache-2.0
+# 0.1.0 is the version in preparation and is not released yet (CHANGELOG.md, "Unreleased").
+# Add date-released, and the repository URL, when it is tagged and published.
+version: 0.1.0
+keywords:
+  - laboratory automation
+  - instrument control
+  - large language models
+  - Model Context Protocol
+  - self-driving laboratories
+abstract: >-
+  labmux defines a vendor-neutral, typed interface to laboratory instruments (capabilities with
+  units, limits and risk levels), runs every request through a safety pipeline (validation, limits,
+  interlocks, human approval, emergency stop, audit log), and exposes a lab to AI models through a
+  small fixed set of tools, as a Model Context Protocol server or through a built-in chat.

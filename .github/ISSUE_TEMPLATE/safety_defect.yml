@@ -1,0 +1,40 @@
+name: Safety defect
+description: labmux or a driver acted when it should have refused, failed to stop, or reported a state that was not true
+labels: [safety]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting this. First make the situation safe with the instrument's own controls.
+        If the defect can be triggered deliberately by a model or an outsider, report it privately instead (SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened on the instrument?
+      description: What was requested, what labmux reported, and what the instrument actually did.
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Instrument (vendor, model, firmware) and driver
+    validations:
+      required: true
+  - type: dropdown
+    id: real
+    attributes:
+      label: Real hardware or simulation?
+      options: [Real hardware, Simulation, Both]
+    validations:
+      required: true
+  - type: textarea
+    id: audit
+    attributes:
+      label: Audit log excerpt
+      description: The records around the event (`labmux audit tail -n 50`). Remove anything private.
+      render: json
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration (device section and safety policy)
+      render: yaml

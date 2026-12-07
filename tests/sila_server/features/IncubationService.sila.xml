@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Feature xmlns="http://www.sila-standard.org" SiLA2Version="1.0" FeatureVersion="1.0" Originator="org.labmux" Category="tests">
+  <Identifier>IncubationService</Identifier>
+  <DisplayName>Incubation Service</DisplayName>
+  <Description>Runs timed incubations. Written for the labmux test-suite.</Description>
+  <Command>
+    <Identifier>Incubate</Identifier>
+    <DisplayName>Incubate</DisplayName>
+    <Description>Hold the sample for the given time and report progress.</Description>
+    <Observable>Yes</Observable>
+    <Parameter>
+      <Identifier>Duration</Identifier>
+      <DisplayName>Duration</DisplayName>
+      <Description>How long to incubate.</Description>
+      <DataType>
+        <Constrained>
+          <DataType><Basic>Real</Basic></DataType>
+          <Constraints>
+            <MinimalInclusive>0</MinimalInclusive>
+            <MaximalInclusive>3600</MaximalInclusive>
+            <Unit>
+              <Label>s</Label>
+              <Factor>1</Factor>
+              <Offset>0</Offset>
+              <UnitComponent><SIUnit>Second</SIUnit><Exponent>1</Exponent></UnitComponent>
+            </Unit>
+          </Constraints>
+        </Constrained>
+      </DataType>
+    </Parameter>
+    <Parameter>
+      <Identifier>Label</Identifier>
+      <DisplayName>Label</DisplayName>
+      <Description>A label for the run.</Description>
+      <DataType>
+        <Constrained>
+          <DataType><Basic>String</Basic></DataType>
+          <Constraints><MaximalLength>20</MaximalLength></Constraints>
+        </Constrained>
+      </DataType>
+    </Parameter>
+    <Response>
+      <Identifier>Report</Identifier>
+      <DisplayName>Report</DisplayName>
+      <Description>What happened.</Description>
+      <DataType><Basic>String</Basic></DataType>
+    </Response>
+    <IntermediateResponse>
+      <Identifier>Elapsed</Identifier>
+      <DisplayName>Elapsed</DisplayName>
+      <Description>Time elapsed so far.</Description>
+      <DataType><Basic>Real</Basic></DataType>
+    </IntermediateResponse>
+    <DefinedExecutionErrors>
+      <Identifier>TooLong</Identifier>
+    </DefinedExecutionErrors>
+  </Command>
+  <DefinedExecutionError>
+    <Identifier>TooLong</Identifier>
+    <DisplayName>Too Long</DisplayName>
+    <Description>The incubation would take too long.</Description>
+  </DefinedExecutionError>
+</Feature>

@@ -1,0 +1,50 @@
+name: Hardware report
+description: You ran a driver against the real instrument - tell us what happened (good news is welcome too)
+labels: [hardware-report]
+body:
+  - type: input
+    id: driver
+    attributes:
+      label: Driver
+      placeholder: mettler.sics_balance
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Instrument (vendor, model, firmware) and how it is connected
+      placeholder: "Mettler Toledo XS205, firmware 5.40, RS-232 via FTDI adapter, 9600 8N1"
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: The lab configuration you used (lab.yaml)
+      description: >-
+        --connect needs a lab.yaml that names the instrument (driver, transport, identity). Leave out
+        tokens and passwords.
+      render: yaml
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `labmux check -c lab.yaml --driver <name> --connect`
+      description: >-
+        No command is sent, but connecting runs the driver's connect sequence, which acts on some
+        instruments (the confirmation lists what the drivers declare in connect_effects). Read the
+        driver's "Before you trust this driver" section first.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What worked, what did not, what surprised you
+      description: Especially anything the driver's documentation lists under "Before you trust this driver".
+  - type: checkboxes
+    id: verified
+    attributes:
+      label: Verification
+      options:
+        - label: I ran these checks myself on the instrument named above and the output is unedited.

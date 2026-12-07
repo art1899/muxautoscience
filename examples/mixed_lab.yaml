@@ -1,0 +1,210 @@
+# A lab with real instruments next to simulated ones.
+#
+# This is what a configuration for a real bench looks like: five instruments
+# with real drivers (four different ones), connected over serial lines and
+# the network, and two simulated instruments that the lab does not own yet.
+# Every real device here carries `simulate: true`, so that the file loads and
+# runs anywhere - also on a computer with none of this hardware. The balance
+# and the pumps then talk to their driver's own emulator; the stirrer and the
+# power supply, whose drivers have none, become a generic simulation of
+# their capabilities. Remove that line from a device once it is really
+# connected.
+#
+# The real drivers in this file are experimental: they were written from
+# the manufacturers' documentation and have never been run against the
+# instruments. labmux therefore asks a person before every action on them
+# (see `supervise_experimental` below) until the lab decides to trust them.
+#
+# Try it:  labmux chat --config examples/mixed_lab.yaml
+
+labmux: 1
+
+lab:
+  name: Formulation bench, room 2.14
+  description: >-
+    Buffer and formulation work: weighing, pH-controlled titration with two
+    syringe pumps on a stirred beaker, and a bench power supply for the
+    electrochemistry cell. The plate reader and the centrifuge are simulated
+    until they are delivered. Ask before starting anything that runs longer
+    than an hour; the bench is shared.
+
+# Where the emergency-stop latch and the audit log are kept (relative to this
+# file). Keep it with the lab's records and back it up.
+state_dir: lab-state
+
+audit:
+  # Write each audit record to disk before going on. Leave it on for real
+  # hardware: the audit log is the record of what was done.
+  fsync: true
+
+safety:
+  # Ask a person from moderate risk upwards (the default).
+  confirm_at: moderate
+  # Ask before every action on a real device whose driver is still experimental,
+  # whatever its risk (the default; shown here because it matters in this lab).
+  supervise_experimental: true
+
+  # Standing approvals: what a person has approved once, here, instead of every
+  # time. Each one names its device and command, says why, and lapses.
+  allow:
+    # Taring and zeroing change only the balance's reference value. Without
+    # these entries every tare would wait for a person, because the balance
+    # driver is experimental. Approvals of real devices should lapse: a person
+    # then decides again whether the driver has earned the trust.
+    - device: balance
+      command: tare
+      max_risk: low
+      reason: Taring changes only the reference value (SOP-07).
+      expires: 2027-06-30
+    - device: balance
+      command: zero
+      max_risk: low
+      reason: Zeroing changes only the reference value (SOP-07).
+      expires: 2027-06-30
+
+  # Commands that are refused here whatever anyone says.
+  deny:
+    - device: stirrer
+      command: set_temperature
+      reason: The beaker on this stirrer is heated in the water bath, never on the plate.
+
+  # Interlocks between devices: refuse a command unless another device is in a
+  # given state. A software interlock catches mistakes early; it never replaces
+  # the instruments' own hardware interlocks.
+  # `*` matches any characters, so this one covers both pumps that feed the
+  # titration beaker (titrant_pump and acid_pump).
+  interlocks:
+    - when: {device: "*_pump", command: infuse}
+      require: {device: stirrer, property: stirring_speed_rpm, above: 0}
+      message: Nothing goes into the titration beaker unless it is stirred; start the stirrer first.
+
+# No `time_scale` here: this lab runs in real time. As long as every device
+# is simulated a time_scale would speed it up, but once a real instrument is
+# connected labmux ignores it (with a warning), because time cannot be sped
+# up for hardware. The seed fixes the simulated measurement noise.
+simulation:
+  seed: 7
+
+# Transports that several devices share. The two syringe pumps are chained on
+# one RS-232 line (each has its own address), and that line is reached through
+# a serial device server on the network.
+transports:
+  pump_bus:
+    type: tcp
+    host: 192.168.20.31         # the serial device server
+    port: 4001                  # its raw-socket port for serial port 1
+    write_termination: "\r"     # NE-1000 line settings (manual sec. 10.2)
+    read_termination: "\x03"
+    timeout_s: 1.0
+
+devices:
+  # ----------------------------------------------------------- real instruments
+
+  balance:
+    driver: mettler.sics_balance
+    name: Analytical balance
+    notes: In the weighing cabinet left of the fume hood. 220 g x 0.1 mg. Close the draft shield before reading.
+    # The balance's serial port and its line settings (MT-SICS: 9600 8N1, CR LF).
+    # /dev/serial/by-id/... names the adapter itself, so it survives a reboot;
+    # /dev/ttyUSB0 may become another instrument after one.
+    transport:
+      type: serial
+      port: /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A10K2XYZ-if00-port0
+      baudrate: 9600
+      bytesize: 8
+      parity: N
+      stopbits: 1
+      xonxoff: false
+      rtscts: false
+      write_termination: "\r\n"
+      read_termination: "\r\n"
+      timeout_s: 2.0
+    options:
+      readability_g: 0.0001     # from the data plate: MT-SICS level 0/1 cannot report it
+    # Identity pinning: the balance must report this serial number when it
+    # connects, or it stays out of service - this catches an adapter plugged
+    # into the wrong instrument. "*" in a value matches anything. A simulated
+    # device is not checked.
+    identity: {serial: "B249718305"}
+    simulate: true
+
+  stirrer:
+    driver: namur.hotplate_stirrer
+    name: Stirrer in the fume hood
+    notes: Stirs the 250 mL titration beaker in the fume hood. Heating is not used on this bench.
+    transport:
+      type: serial
+      port: /dev/serial/by-id/usb-Prolific_PL2303_USB_Serial-if00-port0
+      baudrate: 9600
+      bytesize: 7               # NAMUR: 7 data bits, even parity, 1 stop bit
+      parity: E
+      stopbits: 1
+      write_termination: " \r\n"
+      read_termination: "\r\n"
+      timeout_s: 1.0
+    identity: {model: "RCT digital"}
+    # Site limits: narrower than the instrument allows. A stir bar in a 250 mL
+    # beaker decouples above about 800 rpm.
+    limits:
+      start_stirring: {speed_rpm: {max: 800}}
+    simulate: true
+
+  titrant_pump:
+    driver: newera.ne1000
+    name: Titrant pump (NaOH)
+    notes: Address 0 on the pump line. 10 mL syringe of 0.1 M NaOH; the tube ends in the titration beaker.
+    transport: pump_bus
+    options:
+      address: 0
+      syringe_diameter_mm: 14.43   # B-D 10 mL plastic syringe
+      syringe_volume_ml: 10
+    identity: {model: "NE1000"}
+    # Site limits: never more than 2 mL per stroke, and slowly.
+    limits:
+      infuse: {volume_ml: {max: 2}, flow_rate_ml_min: {max: 5}}
+    simulate: true
+
+  acid_pump:
+    driver: newera.ne1000
+    name: Acid pump (HCl)
+    notes: Address 1 on the pump line. 10 mL syringe of 0.1 M HCl into the titration beaker.
+    transport: pump_bus
+    options:
+      address: 1
+      syringe_diameter_mm: 14.43
+      syringe_volume_ml: 10
+    identity: {model: "NE1000"}
+    limits:
+      infuse: {volume_ml: {max: 2}, flow_rate_ml_min: {max: 5}}
+    simulate: true
+
+  cell_supply:
+    driver: scpi.power_supply
+    name: Bench power supply
+    notes: Powers the electrochemistry cell on the right of the fume hood. Never above 5 V on this cell.
+    transport:
+      type: tcp
+      host: 192.168.20.40
+      port: 5025
+      write_termination: "\n"
+      read_termination: "\n"
+      timeout_s: 2.0
+    identity: {serial: "US24A01234"}
+    limits:
+      set_output: {voltage_v: {max: 5}, current_limit_a: {max: 0.5}}
+    # Switching the output on is a step a person always watches here.
+    risks:
+      enable_output: high
+    simulate: true
+
+  # ------------------------------------------------------ simulated instruments
+
+  plate_reader:
+    driver: sim.plate_reader
+    name: Plate reader (simulated)
+    notes: Simulated until the reader is delivered; reads 96-well plates.
+
+  centrifuge:
+    driver: sim.centrifuge
+    name: Centrifuge (simulated)
+    notes: Simulated until the centrifuge is delivered; four buckets.

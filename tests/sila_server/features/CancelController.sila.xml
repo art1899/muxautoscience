@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Feature xmlns="http://www.sila-standard.org" SiLA2Version="1.0" FeatureVersion="1.0" Originator="org.silastandard" Category="core.commands">
+  <Identifier>CancelController</Identifier>
+  <DisplayName>Cancel Controller</DisplayName>
+  <Description>Cancels running commands. A minimal rendering of the SiLA core feature, written for the labmux test-suite.</Description>
+  <Command>
+    <Identifier>CancelCommand</Identifier>
+    <DisplayName>Cancel Command</DisplayName>
+    <Description>Cancel one running observable command execution.</Description>
+    <Observable>No</Observable>
+    <Parameter>
+      <Identifier>CommandExecutionUUID</Identifier>
+      <DisplayName>Command Execution UUID</DisplayName>
+      <Description>The execution to cancel.</Description>
+      <DataType><DataTypeIdentifier>UUID</DataTypeIdentifier></DataType>
+    </Parameter>
+    <DefinedExecutionErrors>
+      <Identifier>InvalidCommandExecutionUUID</Identifier>
+      <Identifier>OperationNotSupported</Identifier>
+    </DefinedExecutionErrors>
+  </Command>
+  <Command>
+    <Identifier>CancelAll</Identifier>
+    <DisplayName>Cancel All</DisplayName>
+    <Description>Cancel all running commands.</Description>
+    <Observable>No</Observable>
+  </Command>
+  <DataTypeDefinition>
+    <Identifier>UUID</Identifier>
+    <DisplayName>UUID</DisplayName>
+    <Description>A command execution UUID.</Description>
+    <DataType>
+      <Constrained>
+        <DataType><Basic>String</Basic></DataType>
+        <Constraints>
+          <Length>36</Length>
+          <Pattern>[0-9a-f]{8}\-[0-9a-f]{4}\-[0-9a-f]{4}\-[0-9a-f]{4}\-[0-9a-f]{12}</Pattern>
+        </Constraints>
+      </Constrained>
+    </DataType>
+  </DataTypeDefinition>
+  <DefinedExecutionError>
+    <Identifier>InvalidCommandExecutionUUID</Identifier>
+    <DisplayName>Invalid Command Execution UUID</DisplayName>
+    <Description>No such running execution.</Description>
+  </DefinedExecutionError>
+  <DefinedExecutionError>
+    <Identifier>OperationNotSupported</Identifier>
+    <DisplayName>Operation Not Supported</DisplayName>
+    <Description>This execution cannot be cancelled.</Description>
+  </DefinedExecutionError>
+</Feature>

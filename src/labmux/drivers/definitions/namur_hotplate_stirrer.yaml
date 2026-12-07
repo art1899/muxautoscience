@@ -1,0 +1,237 @@
+# labmux-driver
+# A hotplate stirrer speaking the NAMUR command set (IKA RCT digital, C-MAG HS 7
+# control and similar instruments).
+#
+# Written from hardware-tested open-source drivers and third-party notes on the
+# manuals, and tested against an emulator only.  No manual was opened by the
+# author.  Compare every line marked "VERIFY" with your instrument's manual, run
+#   labmux check --driver namur_hotplate_stirrer.yaml
+# and then try the instrument with water in a beaker before anything else.
+labmux_driver: 1
+driver: namur.hotplate_stirrer
+vendor: Generic (NAMUR)
+model: NAMUR hotplate stirrer
+description: >-
+  A magnetic hotplate stirrer controlled over RS-232 with the NAMUR command set
+  used by IKA and others (IN_PV_x, OUT_SP_x, START_x, STOP_x). Written from
+  documentation and tested against an emulator only; it has not been run
+  against a real instrument, so supervise it closely on first use.
+maturity: experimental
+
+transport:
+  kind: stream
+  types: [serial]
+  defaults:
+    baudrate: 9600
+    bytesize: 7                 # 7 data bits, even parity, 1 stop bit (7E1)
+    parity: E
+    stopbits: 1
+    # VERIFY against your manual: documented as blank CR LF; several drivers
+    # that ran on hardware send a plain CR LF.
+    write_termination: " \r\n"
+    read_termination: "\r\n"
+    timeout_s: 1
+  forbidden_in_values: "\r\n;"
+  max_reply_chars: 80           # NAMUR lines are at most 80 characters
+
+options:
+  # Which channel number means what differs between models.
+  # VERIFY against your manual (values below: RCT digital / C-MAG HS 7 control).
+  temperature_channel:
+    type: integer
+    default: 1
+    minimum: 1
+    maximum: 99
+    description: >-
+      Channel of the temperature setpoint and of heating on/off (OUT_SP_x,
+      IN_SP_x, START_x, STOP_x). 1 on the RCT digital.
+  measure_channel:
+    type: integer
+    default: 2
+    minimum: 1
+    maximum: 99
+    description: >-
+      Channel read as temperature_c (IN_PV_x). 2 = the hotplate surface on the
+      RCT digital, 1 = the external sensor (use 1 when the probe is in the medium).
+  speed_channel:
+    type: integer
+    default: 4
+    minimum: 1
+    maximum: 99
+    description: Channel of the stirring speed (OUT_SP_x, IN_PV_x, START_x, STOP_x). 4 on most models.
+
+# NAMUR has no documented "is the heater on?" query, so the driver remembers
+# whether it switched heating on or off since connecting: true, false, or null
+# when it does not know (after connecting, and after a command that failed
+# half-way).  Only a known "off" hides the setpoint.
+state:
+  heating_on: null
+
+identify:
+  query: "IN_NAME"
+  parse: "{model}"        # e.g. 'RCT digital', 'C-MAG HS7'; pin it with 'identity:' in the lab configuration
+
+errors:
+  replies:
+    # VERIFY against your manual: older RET control-visc models answer a bad
+    # request with a negative code; current models stay silent (a timeout).
+    - match: "/-(?P<code>8[3-7])/"
+      message: "the stirrer reported error -{code}"
+      codes: {83: wrong parity, 84: unknown command, 85: wrong command order, 86: invalid setpoint, 87: not enough memory}
+
+capabilities: [temperature_control, stirring]
+
+commands:
+  set_temperature:
+    unsupported: [ramp_rate_c_min]
+    steps:
+      # Set commands are never answered: send, then read back to verify.
+      # (After each send: labmux listens briefly - transport resync_settle_s -
+      # for an error line such as -85, which fails the command.)
+      - send: "OUT_SP_{temperature_channel} {temperature_c:.1f}"
+      - wait_s: 0.1
+      - send: "START_{temperature_channel}"
+      - set: {heating_on: true}
+      - wait_s: 0.1
+      # VERIFY against your instrument: one driver reports that START resets the
+      # setpoint to 0 on some units, so the setpoint is sent again.
+      - send: "OUT_SP_{temperature_channel} {temperature_c:.1f}"
+      - wait_s: 0.1
+      # read: true - this query only asks, so the target_temperature_c property
+      # may send it too (without it, every message of a command counts as acting).
+      - query: "IN_SP_{temperature_channel}"
+        parse: "{value:f} {channel:d}"
+        verify: abs(value - temperature_c) <= 0.15 and channel == temperature_channel
+        read: true
+  stop_temperature_control:
+    steps:
+      - send: "STOP_{temperature_channel}"
+      - set: {heating_on: false}
+  start_stirring:
+    steps:
+      - send: "OUT_SP_{speed_channel} {speed_rpm:.0f}"
+      - wait_s: 0.1
+      - send: "START_{speed_channel}"
+      - wait_s: 0.1
+      - query: "IN_SP_{speed_channel}"
+        parse: "{value:f} {channel:d}"
+        verify: abs(value - speed_rpm) <= 1 and channel == speed_channel
+        read: true
+      # Timed stirring: wait, then stop.  Cancelling the job runs stop: below.
+      - wait_s: duration_s
+        when: duration_s
+      - send: "STOP_{speed_channel}"
+        when: duration_s
+  stop_stirring:
+    send: "STOP_{speed_channel}"
+
+properties:
+  temperature_c:
+    query: "IN_PV_{measure_channel}"
+    parse: "{value:f} {channel:d}"
+    verify: channel == measure_channel
+  target_temperature_c:
+    query: "IN_SP_{temperature_channel}"
+    parse: "{value:f} {channel:d}"
+    verify: channel == temperature_channel
+    null_when: heating_on == false
+  stirring_speed_rpm:
+    query: "IN_PV_{speed_channel}"
+    parse: "{value:f} {channel:d}"
+    verify: channel == speed_channel
+
+# Heating off first, then the stirrer: liquid heated without stirring can boil over.
+stop:
+  - send: "STOP_{temperature_channel}"
+  - wait_s: 0.1
+  - send: "STOP_{speed_channel}"
+  - set: {heating_on: false}
+
+limits:
+  # VERIFY against your manual: RCT digital values (plate up to 310 degC,
+  # 0-1500 rpm).  Narrow them further for your vessel and medium in the lab
+  # configuration; a site can narrow, never widen.
+  set_temperature:
+    temperature_c: {min: 0, max: 310}
+  start_stirring:
+    speed_rpm: {min: 50, max: 1500}
+
+checks:
+  - identify: true
+    exchange: [["IN_NAME", "RCT digital"]]
+    value: {model: RCT digital}
+  - call: set_temperature
+    params: {temperature_c: 60}
+    exchange:
+      - ["OUT_SP_1 60.0", null]
+      - ["START_1", null]
+      - ["OUT_SP_1 60.0", null]
+      - ["IN_SP_1", "60.0 1"]
+  - call: set_temperature   # the read-back disagrees: the call fails, says what was read, and stops
+    params: {temperature_c: 60}
+    exchange:
+      - ["OUT_SP_1 60.0", null]
+      - ["START_1", null]
+      - ["OUT_SP_1 60.0", null]
+      - ["IN_SP_1", "0.0 1"]
+      - ["STOP_1", null]
+      - ["STOP_4", null]
+    error: "read back '0.0 1'"
+    state_after: {heating_on: false}   # the stop steps that followed switched heating off
+  - call: set_temperature   # an old RET answers a negative code
+    params: {temperature_c: 60}
+    exchange:
+      - ["OUT_SP_1 60.0", null]
+      - ["START_1", null]
+      - ["OUT_SP_1 60.0", null]
+      - ["IN_SP_1", "-86"]
+      - ["STOP_1", null]
+      - ["STOP_4", null]
+    error: "invalid setpoint"
+  - call: stop_temperature_control
+    exchange: [["STOP_1", null]]
+  - call: start_stirring
+    params: {speed_rpm: 500}
+    exchange:
+      - ["OUT_SP_4 500", null]
+      - ["START_4", null]
+      - ["IN_SP_4", "500.0 4"]
+  - call: start_stirring    # timed: stirs, waits (no real time in checks), stops
+    params: {speed_rpm: 300, duration_s: 60}
+    exchange:
+      - ["OUT_SP_4 300", null]
+      - ["START_4", null]
+      - ["IN_SP_4", "300.0 4"]
+      - ["STOP_4", null]
+  - call: stop_stirring
+    exchange: [["STOP_4", null]]
+  - stop: true
+    exchange: [["STOP_1", null], ["STOP_4", null]]
+  - stop: true              # an old RET refuses STOP_1: the stop is not confirmed, STOP_4 still goes out
+    exchange: [["STOP_1", "-85"], ["STOP_4", null]]
+    error: "wrong command order"
+    state_after: {heating_on: null}   # not known any more
+  - read: temperature_c
+    exchange: [["IN_PV_2", "23.5 2"]]
+    value: 23.5
+  - read: temperature_c     # the external sensor, chosen with an option
+    options: {measure_channel: 1}
+    exchange: [["IN_PV_1", "41.2 1"]]
+    value: 41.2
+  - read: temperature_c     # an answer for another channel means the line is out of step
+    exchange: [["IN_PV_2", "23.5 1"]]
+    error: "fails the check channel == measure_channel"
+  - read: target_temperature_c
+    state: {heating_on: true}
+    exchange: [["IN_SP_1", "60.0 1"]]
+    value: 60.0
+  - read: target_temperature_c   # switched off by this driver: no target
+    state: {heating_on: false}
+    exchange: [["IN_SP_1", "60.0 1"]]
+    value: null
+  - read: target_temperature_c   # not known since connecting: the instrument's setpoint is shown
+    exchange: [["IN_SP_1", "60.0 1"]]
+    value: 60.0
+  - read: stirring_speed_rpm
+    exchange: [["IN_PV_4", "498.0 4"]]
+    value: 498.0

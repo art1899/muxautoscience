@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "labmux": {
+      "type": "stdio",
+      "command": "/path/to/.venv/bin/labmux",
+      "args": ["mcp", "-c", "/path/to/my-lab/lab.yaml", "--console"]
+    }
+  }
+}

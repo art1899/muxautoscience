@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Feature xmlns="http://www.sila-standard.org" SiLA2Version="1.0" FeatureVersion="1.0" Originator="org.labmux" Category="tests">
+  <Identifier>SampleStore</Identifier>
+  <DisplayName>Sample Store</DisplayName>
+  <Description>Stores sample records. Written for the labmux test-suite to cover SiLA data types and metadata.</Description>
+  <Command>
+    <Identifier>StoreSample</Identifier>
+    <DisplayName>Store Sample</DisplayName>
+    <Description>Store a sample record and return what was stored.</Description>
+    <Observable>No</Observable>
+    <Parameter>
+      <Identifier>Sample</Identifier>
+      <DisplayName>Sample</DisplayName>
+      <Description>The sample record.</Description>
+      <DataType><DataTypeIdentifier>SampleRecord</DataTypeIdentifier></DataType>
+    </Parameter>
+    <Parameter>
+      <Identifier>Tags</Identifier>
+      <DisplayName>Tags</DisplayName>
+      <Description>Free tags.</Description>
+      <DataType><List><DataType><Basic>String</Basic></DataType></List></DataType>
+    </Parameter>
+    <Parameter>
+      <Identifier>Payload</Identifier>
+      <DisplayName>Payload</DisplayName>
+      <Description>Raw bytes.</Description>
+      <DataType><Basic>Binary</Basic></DataType>
+    </Parameter>
+    <Response>
+      <Identifier>Stored</Identifier>
+      <DisplayName>Stored</DisplayName>
+      <Description>The stored record.</Description>
+      <DataType><DataTypeIdentifier>SampleRecord</DataTypeIdentifier></DataType>
+    </Response>
+    <Response>
+      <Identifier>StoredAt</Identifier>
+      <DisplayName>Stored At</DisplayName>
+      <Description>When it was stored.</Description>
+      <DataType><Basic>Timestamp</Basic></DataType>
+    </Response>
+    <Response>
+      <Identifier>Echo</Identifier>
+      <DisplayName>Echo</DisplayName>
+      <Description>The payload as received.</Description>
+      <DataType><Basic>Binary</Basic></DataType>
+    </Response>
+  </Command>
+  <Property>
+    <Identifier>SampleCount</Identifier>
+    <DisplayName>Sample Count</DisplayName>
+    <Description>How many samples are stored.</Description>
+    <Observable>No</Observable>
+    <DataType><Basic>Integer</Basic></DataType>
+  </Property>
+  <Metadata>
+    <Identifier>OperatorBadge</Identifier>
+    <DisplayName>Operator Badge</DisplayName>
+    <Description>The badge of the person responsible for the call.</Description>
+    <DataType><Basic>String</Basic></DataType>
+  </Metadata>
+  <DataTypeDefinition>
+    <Identifier>SampleRecord</Identifier>
+    <DisplayName>Sample Record</DisplayName>
+    <Description>A sample.</Description>
+    <DataType>
+      <Structure>
+        <Element>
+          <Identifier>SampleId</Identifier>
+          <DisplayName>Sample Id</DisplayName>
+          <Description>Identifier of the sample.</Description>
+          <DataType>
+            <Constrained>
+              <DataType><Basic>String</Basic></DataType>
+              <Constraints><Pattern>[A-Z]{2}[0-9]{4}</Pattern></Constraints>
+            </Constrained>
+          </DataType>
+        </Element>
+        <Element>
+          <Identifier>Volume</Identifier>
+          <DisplayName>Volume</DisplayName>
+          <Description>Volume of the sample.</Description>
+          <DataType><Basic>Real</Basic></DataType>
+        </Element>
+        <Element>
+          <Identifier>Collected</Identifier>
+          <DisplayName>Collected</DisplayName>
+          <Description>Day of collection.</Description>
+          <DataType><Basic>Date</Basic></DataType>
+        </Element>
+      </Structure>
+    </DataType>
+  </DataTypeDefinition>
+</Feature>

@@ -1,0 +1,17 @@
+# A lab configuration that uses the plugins of acme-labmux (pip install -e . first).
+# 'simulate: true' runs the driver's own code against its emulator: nothing is plugged in.
+labmux: 1
+lab:
+  name: UV bench
+  description: One UV chamber for crosslinking membranes.
+safety:
+  rules:
+    - use: acme.uv_exposure_limit
+      options: {confirm_above_s: 300, refuse_above_s: 1200}
+devices:
+  uv_1:
+    name: UV chamber
+    driver: acme.uv_chamber
+    simulate: true
+agent:
+  backend: acme.status

@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e '.[dev]'
+      - run: ruff format --check src tests
+      - run: ruff check src tests
+      - run: mypy
+
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: python -m pip install -e '.[dev]'
+      # No hardware, no network beyond 127.0.0.1, no API key: everything runs against simulators and fakes.
+      - run: python -m pytest tests -q
+
+  lowest-versions:
+    name: lowest declared versions, Python 3.11
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install uv
+      # The lowest versions the declared dependencies resolve to (the dev extra's own floors included),
+      # in an environment outside the checkout: the declared minimum versions are the tested ones.
+      - run: uv venv --python 3.11 "$RUNNER_TEMP/lowest"
+      - run: uv pip install --python "$RUNNER_TEMP/lowest/bin/python" --resolution lowest-direct -e '.[dev]'
+      - run: '"$RUNNER_TEMP/lowest/bin/python" -m pytest tests -q'
+
+  console-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e '.[dev,e2e]'
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest tests/e2e -q -m e2e
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install build
+      - run: python -m build
+      # The wheel must work on its own: install it into a clean environment and run the demo checks.
+      - run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install dist/*.whl
+          cd /tmp && /tmp/wheel-env/bin/labmux --version
+          cd /tmp && /tmp/wheel-env/bin/labmux init wheel-demo
+          cd /tmp/wheel-demo && /tmp/wheel-env/bin/labmux check
+      # The sdist must be self-contained, as packagers use it: its own tests pass from the unpacked
+      # archive, against the installed wheel (the browser tests skip: no Playwright here).
+      - run: |
+          python -m venv /tmp/sdist-env
+          /tmp/sdist-env/bin/pip install "$(ls dist/*.whl)[dev]"
+          mkdir /tmp/sdist && tar -xzf dist/*.tar.gz -C /tmp/sdist
+          cd /tmp/sdist/labmux-* && /tmp/sdist-env/bin/python -m pytest tests -q -p no:cacheprovider

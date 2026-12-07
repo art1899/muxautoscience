@@ -1,0 +1,165 @@
+# Every simulated instrument that ships with labmux, once.
+#
+# For tests, for front-end development and for anyone who wants to see every
+# kind of instrument labmux knows. It is not a bench anyone would build: see
+# demo_lab.yaml (what `labmux init` writes) for a coherent one, and
+# mixed_lab.yaml for real instruments next to simulated ones.
+#
+# Each device uses its driver's defaults. The options a simulated instrument
+# takes (`options:` in a device entry) are listed with its class in
+# src/labmux/sim/instruments.py.
+
+labmux: 1
+
+lab:
+  name: Full simulated bench
+  description: >-
+    One of every simulated instrument in labmux, for trying things out and for
+    tests. Nothing here is real hardware.
+
+# The emergency-stop state and the audit log of this lab, relative to this file.
+# It has a directory of its own so that it can run next to demo_lab.yaml: one
+# state directory belongs to one lab and to one running labmux process.
+state_dir: .labmux-full-bench
+
+safety:
+  confirm_at: moderate          # the default: a person approves moderate and high risk
+
+simulation:
+  time_scale: 100               # ten simulated minutes take six real seconds
+  seed: 1                       # the same measurements on every run
+
+devices:
+  # heating, shaking, stirring
+  heater_shaker:
+    driver: sim.heater_shaker
+    name: Heater-shaker
+    notes: Holds one 96-well plate; lock the clamp before shaking.
+  hotplate:
+    driver: sim.hotplate_stirrer
+    name: Hotplate stirrer
+    notes: A 250 mL beaker of water with a stir bar stands on the plate.
+
+  # centrifugation and weighing
+  centrifuge:
+    driver: sim.centrifuge
+    name: Centrifuge
+    notes: Four-place swing-out rotor; load buckets in balanced pairs.
+  balance:
+    driver: sim.balance
+    name: Analytical balance
+    notes: 220 g x 0.1 mg, in a draft shield.
+
+  # liquids
+  liquid_handler:
+    driver: sim.liquid_handler
+    name: Liquid handler
+    notes: Eleven-slot deck, empty at the start; declare labware with load_labware.
+  reagent_dispenser:
+    driver: sim.reagent_dispenser
+    name: Reagent dispenser
+    notes: Line 1 holds assay buffer, line 2 water; lines 3 and 4 are empty.
+  syringe_pump:
+    driver: sim.syringe_pump
+    name: Syringe pump
+    notes: 5 mL syringe. Port reservoir holds water; line_1 to line_4 lead to the reactor inlets.
+  peristaltic_pump:
+    driver: sim.peristaltic_pump
+    name: Peristaltic pump
+    notes: Circulates water from the bath through the jacket of the reactor.
+  selector_valve:
+    driver: sim.selector_valve
+    name: Selector valve
+    notes: Connects its common line to one of its six ports (waste, sample, reagent_a, reagent_b, buffer, column).
+
+  # optical
+  plate_reader:
+    driver: sim.plate_reader
+    name: Plate reader
+    notes: Multimode reader; a 96-well plate is in the drawer.
+  spectrophotometer:
+    driver: sim.spectrophotometer
+    name: UV-Vis spectrophotometer
+    notes: Eight-cell changer with 10 mm quartz cuvettes.
+  imager:
+    driver: sim.imager
+    name: Plate imager
+    notes: Inverted imager; a 96-well cell-culture plate is on the stage.
+
+  # thermal and atmosphere
+  thermocycler:
+    driver: sim.thermocycler
+    name: Thermocycler
+    notes: 96-well block; close the lid before a run.
+  incubator:
+    driver: sim.incubator
+    name: CO2 incubator
+    options: {initial_temperature_c: 37, initial_co2_pct: 5}
+    notes: Cell cultures inside, at 37 degC and 5 % CO2; it keeps its settings during a stop.
+
+  # sensors
+  ph_meter:
+    driver: sim.ph_meter
+    name: pH meter
+    notes: Electrode in the beaker on the hotplate.
+  conductivity_meter:
+    driver: sim.conductivity_meter
+    name: Conductivity meter
+    notes: Cell in the beaker on the hotplate.
+  thermometer:
+    driver: sim.thermometer
+    name: Thermometer
+    notes: Pt100 probe in the water bath.
+  pressure_gauge:
+    driver: sim.pressure_gauge
+    name: Pressure gauge
+    notes: Reads the pressure of the vacuum line.
+
+  # gases, vacuum and power
+  power_supply:
+    driver: sim.power_supply
+    name: Bench power supply
+    notes: A 100 ohm test load is connected to the output.
+  mass_flow_controller:
+    driver: sim.mass_flow_controller
+    name: Mass flow controller
+    notes: Air into the reactor headspace.
+  vacuum_controller:
+    driver: sim.vacuum_controller
+    name: Vacuum controller
+    notes: Diaphragm pump on the rotary evaporator.
+
+  # plate handling
+  plate_sealer:
+    driver: sim.plate_sealer
+    name: Plate sealer
+    notes: Heat sealer; a plate is on the stage.
+  plate_peeler:
+    driver: sim.plate_peeler
+    name: Plate peeler
+    notes: Removes heat seals; a sealed plate is on the stage.
+  barcode_reader:
+    driver: sim.barcode_reader
+    name: Barcode reader
+    notes: Reads the barcode of the plate on the robot's scan position.
+  robot_arm:
+    driver: sim.robot_arm
+    name: Plate mover
+    notes: Moves plates between the hotel and the instruments in its guarded cell.
+
+  # signals, programs, raw commands
+  daq:
+    driver: sim.daq
+    name: Data acquisition unit
+    notes: ai1 reads the water bath temperature, di1 the fume-hood sash, do1 switches the circulation pump's mains socket.
+  hplc:
+    driver: sim.hplc
+    name: HPLC
+    notes: C18 column installed; methods equilibrate, gradient_5_95_15min and column_wash.
+  serial_gadget:
+    driver: sim.serial_gadget
+    name: Serial gadget
+    notes: A simple line instrument that answers MEAS?, UNIT? and STATUS?.
+    # send_raw_command is opt-in: no lab gets it by accident. Enabling it here
+    # is a deliberate decision, recorded in the audit log; it stays high risk.
+    enable: [send_raw_command]

@@ -1,0 +1,41 @@
+// GitHub Codespaces (and VS Code Dev Containers): labmux with its demonstration lab, in the browser.
+//
+// What happens when the Codespace is created: post-create.sh installs labmux with all its extras and
+// copies the demonstration's bench (examples/demo/lab.yaml, everything simulated) to demo/lab.yaml.
+// Each time you attach, start-demo.sh starts the operator console on port 8765 (if it is not running
+// yet) and prints the sign-in link under the Codespace's forwarded https address.
+//
+// Assumed about Codespaces, and not tried here (no Codespace was available where this was written; a
+// local reverse proxy in tests/test_web_public_url.py stands in for GitHub's): the variables
+// CODESPACE_NAME and GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN are set, the forwarded address is
+// https://<CODESPACE_NAME>-8765.<GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN>, and the forwarding proxy
+// ends TLS. The port stays private (only you, signed in to GitHub, can open it); keep it that way.
+{
+  "name": "labmux demo",
+  "image": "mcr.microsoft.com/devcontainers/python:3.13",
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "postAttachCommand": "bash .devcontainer/start-demo.sh",
+  "forwardPorts": [8765],
+  "portsAttributes": {
+    "8765": {
+      "label": "labmux operator console",
+      "protocol": "http",
+      "onAutoForward": "notify"
+    }
+  },
+  // Set it under GitHub -> Settings -> Codespaces -> Secrets (never in this file).
+  "secrets": {
+    "ANTHROPIC_API_KEY": {
+      "description": "Anthropic API key for the console's chat with Claude. Without it the console still runs (lab, approvals, emergency stop), but the chat says it is unavailable.",
+      "documentationUrl": "https://docs.anthropic.com/en/api/getting-started"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python"]
+    },
+    "codespaces": {
+      "openFiles": ["README.md"]
+    }
+  }
+}
