@@ -54,7 +54,10 @@ class OnePieceHTTPConnection(http.client.HTTPConnection):
             self.connect()
         try:
             self._held.append(bytes(memoryview(data)))
-        except TypeError:  # a file or an iterable: what is held goes first, then this as usual
+        except TypeError:
+            # Not bytes-like: a chunk of an iterable body that is itself an iterable of bytes, which
+            # the stock send() also takes.  (A file body never arrives here: http.client reads it in
+            # blocks of bytes, which are held.)  What is held goes first, then this as usual.
             held, self._held = self._held, None
             if held:
                 super().send(b"".join(held))

@@ -35,17 +35,17 @@ def _answer(status: int, reason: str, body: object) -> bytes:
 def _read_request(conn: socket.socket) -> bytes:
     """The whole request: the head, then as many bytes as Content-Length says."""
     data = b""
-    while b"\r\n\r\n" not in data:
-        data += conn.recv(65536)
+    while b"\r\n\r\n" not in data and (chunk := conn.recv(65536)):
+        data += chunk
     head, _, body = data.partition(b"\r\n\r\n")
     length = 0
     for line in head.split(b"\r\n")[1:]:
         name, _, value = line.partition(b":")
         if name.strip().lower() == b"content-length":
             length = int(value)
-    while len(body) < length:
-        body += conn.recv(65536)
-    return data
+    while len(body) < length and (chunk := conn.recv(65536)):
+        body += chunk
+    return head + b"\r\n\r\n" + body  # the body may have come in later reads than the head
 
 
 class _Server:
@@ -134,7 +134,7 @@ def test_a_request_without_a_body_leaves_in_one_send(client_sends: list[bytes]) 
     assert client_sends == [server.received] and server.received.endswith(b"\r\n\r\n")
 
 
-def test_a_server_that_reads_once_answers_and_closes_is_still_heard() -> None:
+def test_a_server_that_reads_once_answers_and_closes_is_still_heard(client_sends: list[bytes]) -> None:
     # The console's shape: it answers from the head and closes at once.  The whole request was in
     # its one read, so nothing is left unread and the close is an orderly one.  _http is the helper
     # the console's tests send their requests with (tests/test_automations_hostile.py ...).
@@ -146,6 +146,9 @@ def test_a_server_that_reads_once_answers_and_closes_is_still_heard() -> None:
     assert (status, answer) == (404, {"error": {"message": "no automation"}})
     assert server.received.startswith(b"DELETE /api/automations/.. HTTP/1.1\r\n")
     assert server.received.endswith(b"\r\n\r\n{}")
+    # Whether the server's one read holds a request sent in two pieces depends on timing; what
+    # was handed to the socket does not.
+    assert client_sends == [server.received]
 
 
 @pytest.mark.parametrize(
@@ -168,6 +171,19 @@ def test_a_body_from_a_file_still_goes_out_whole() -> None:
     connection = OnePieceHTTPConnection("127.0.0.1", int(server.url.rsplit(":", 1)[1]), timeout=10)
     try:
         connection.request("POST", "/x", body=io.BytesIO(b'{"a": 1}'), headers={"Content-Length": "8"})
+        assert connection.getresponse().status == 200
+    finally:
+        connection.close()
+    server.join()
+    assert server.received.endswith(b'\r\n\r\n{"a": 1}')
+
+
+def test_a_chunk_that_is_not_bytes_still_goes_out_as_the_stock_send_sends_it() -> None:
+    # http.client's send() also takes an iterable of bytes as one chunk of an iterable body.
+    server = _Server(_answer(200, "OK", {}), one_recv=False)
+    connection = OnePieceHTTPConnection("127.0.0.1", int(server.url.rsplit(":", 1)[1]), timeout=10)
+    try:
+        connection.request("POST", "/x", body=[[b'{"a"', b": 1}"]], headers={"Content-Length": "8"})
         assert connection.getresponse().status == 200
     finally:
         connection.close()
