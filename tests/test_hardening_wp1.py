@@ -1080,7 +1080,7 @@ async def test_a_second_cancellation_does_not_cut_the_stop_short() -> None:
         await until(lambda: cf.rotor_rpm == 12000)  # it runs
         queued = await lab.submit("cf_1", "nudge")
         first = asyncio.ensure_future(lab.cancel(job.id))
-        await asyncio.sleep(0.03)  # the stop is on its way to the instrument ...
+        await until(lambda: "stop() begins" in cf.log)  # the stop is on its way to the instrument ...
         second = asyncio.ensure_future(lab.cancel(job.id))  # ... when somebody cancels again
         await asyncio.gather(first, second)
         assert job.state is JobState.CANCELLED

@@ -1459,11 +1459,19 @@ def bench(dev: Device, stop_timeout_s: float = 2.0) -> tuple[Lab, CallContext]:
     return lab, CallContext(actor="model", source="test", approver=Approver(True))
 
 
+@pytest.mark.parametrize("tail", [LATE, 1.0], ids=["at-the-next-read", "after-the-listen"])
 @pytest.mark.parametrize("refused", ["STOP_1", "STOP_4"])
-async def test_v2_a_refusal_split_across_the_listen_is_not_a_confirmed_stop(refused: str) -> None:
+async def test_v2_a_refusal_split_across_the_listen_is_not_a_confirmed_stop(
+    refused: str, tail: str | float, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """'-8' within the listen after the send, '5' after it: the stop was refused all the same."""
-    dev, wire, _ = namur({refused: [[(SOON, b"-8"), (LATE, b"5\r\n")]]}, settle_s=0.1)
-    lab, _ = bench(dev)
+    # A line that has begun within the listen (0.1 s) is read to its end within a limit of its own
+    # (_LATE_QUIET_STOP_S), not within what is left of the listen.  With tail=1.0 the '5' comes a
+    # second after the request, long after the listen has ended; the line's own limit is raised to
+    # 5 s here so that a busy computer cannot make that second look too late.
+    monkeypatch.setattr("labmux.declarative._LATE_QUIET_STOP_S", 5.0)
+    dev, wire, _ = namur({refused: [[(SOON, b"-8"), (tail, b"5\r\n")]]}, timeout_s=10.0, settle_s=0.1)
+    lab, _ = bench(dev, stop_timeout_s=30.0)
     async with lab:
         report = await lab.emergency_stop("test", ctx=CallContext(actor="pat", source="test"))
     outcome = report["devices"]["dev"]

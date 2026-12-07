@@ -264,8 +264,9 @@ async def test_a_client_that_cannot_ask_leaves_the_request_to_the_console(
     async with connect(toolset, mode) as client:
         started = time.monotonic()
         result = await client.call_tool("execute_command", {**MIX, "wait_s": 0.05})
-        # Not the operator's decision, which never comes (with room for a slow machine).
-        assert time.monotonic() - started < 10
+        # Not the operator's decision, which never comes, nor the longest wait a call may make (5 s):
+        # room for a slow machine, and still a bound that a call which sat anything out would break.
+        assert time.monotonic() - started < toolset.max_wait_s
         out = data(result)
         assert result.is_error is False
         assert out["status"] == "pending_approval" and "console" in out["next"]
@@ -473,7 +474,8 @@ async def test_asking_again_for_what_waits_at_the_console_does_not_hang(
         assert first["status"] == "pending_approval"
         started = time.monotonic()
         again = data(await client.call_tool("execute_command", DESTRUCT))
-        assert time.monotonic() - started < 10  # not the operator's decision, which never comes
+        # Not the operator's decision, which never comes, nor the longest wait a call may make.
+        assert time.monotonic() - started < toolset.max_wait_s
         assert (again["job_id"], again["status"]) == (first["job_id"], "pending_approval")
     assert len(lab.jobs.recent()) == 1 and len(lab.approvals.pending()) == 1
     assert heater(lab).calls == []
@@ -502,7 +504,8 @@ async def test_a_retry_that_differs_only_in_form_does_not_wait_for_the_console(
         second = data(await client.call_tool("execute_command", again))
         # The call has ended, and so has everything that watched over it.
         await settled(lambda: not stray_tasks(before) and watchers(lab) == idle)
-        assert time.monotonic() - started < 10  # not the operator's decision, which never comes
+        # Not the operator's decision, which never comes, nor the longest wait a call may make.
+        assert time.monotonic() - started < toolset.max_wait_s
         assert (second["job_id"], second["status"]) == (first["job_id"], "pending_approval")
         # Nobody was asked again, and nothing was stacked on the waiting request.
         assert len(human.asked) == 1
@@ -949,7 +952,8 @@ async def test_a_retry_that_differs_only_in_form_is_asked_the_open_question(
         (job,) = lab.jobs.recent()
         started = time.monotonic()
         asked = await client.session.call_tool("execute_command", again, allow_input_required=True)
-        assert time.monotonic() - started < 10  # not the decision on the open question
+        # Not the decision on the open question, nor the longest wait a call may make.
+        assert time.monotonic() - started < toolset.max_wait_s
         assert isinstance(asked, types.InputRequiredResult)
         assert asked.input_requests == first.input_requests
         assert len(lab.jobs.recent()) == 1 and len(lab.approvals.pending()) == 1

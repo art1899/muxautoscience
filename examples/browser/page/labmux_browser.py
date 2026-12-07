@@ -70,14 +70,17 @@ MODEL_ON_ACCOUNT = "claude-via-page"
 MODEL_ON_KEY = "claude-via-api-key"
 
 CLAUDE_UNAVAILABLE_REASON = (
-    "Claude is not available in this view of the page, so the chat cannot answer here "
-    "(the page was opened outside a Claude viewer, or the viewer does not offer Claude to it)."
+    "Claude is not available in this view of the page, so the chat cannot answer here. To chat with "
+    "Claude, make a copy of the page that is your own: the steps are below. Everything else on this "
+    "page works without Claude: the devices, approvals, the emergency stop and the jobs."
 )
+#: The way to a copy of the page in which the chat can ask Claude, in the words the page's owner chose
+#: for visitors.  A visitor who is not the owner sees the shared page without Claude; in their own copy
+#: (claude.ai's "duplicate") they are the owner, and the chat asks Claude on their account.
 CLAUDE_UNAVAILABLE_REMEDIES = (
-    "Open this page from its link on claude.ai while you are signed in to Claude: the chat then asks "
-    "Claude on your own account (you are asked first).",
-    "Everything else on this page works without Claude: the devices, approvals, the emergency stop "
-    "and the jobs.",
+    "Create or log in to your Claude account",
+    "Reopen the given link and click the duplicate button on the top left drop down menu",
+    "Enjoy :)",
 )
 
 # -- stand-ins for what a browser tab does not have -------------------------------------------------
@@ -166,8 +169,9 @@ _PERMANENT = {
         "emergency stop and the jobs."
     ),
     "capability_disabled": (
-        "This view of the page cannot ask Claude. Open the page from its link on claude.ai (an "
-        "up-to-date browser or Claude app). Everything else here works without the chat."
+        "This view of the page cannot ask Claude. To chat with Claude, make a copy of the page that is "
+        "your own: create or log in to your Claude account, reopen the link you were given and click the "
+        "duplicate button on the top left drop down menu. Everything else here works without the chat."
     ),
 }
 _PERMANENT["not_declared"] = _PERMANENT["capability_disabled"]

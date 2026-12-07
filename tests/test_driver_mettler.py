@@ -475,7 +475,7 @@ async def test_a_reply_that_never_comes_delays_the_next_command_only_boundedly()
     emu.place(3.0)
     assert await device.read("weight_g") == 3.0
     # Delayed by the settle limit after 'S' went out (less at most a timer tick), and then no longer.
-    assert 0.9 <= time.monotonic() - started < 10.0
+    assert 0.9 <= time.monotonic() - started < device.options.settle_timeout_s + 2.0
     await device.disconnect()
 
 
@@ -1214,7 +1214,7 @@ async def test_an_abandoned_stable_read_holds_the_line_for_the_settle_limit_not_
     assert await device.read("weight_g") == 100.0
     # Held for the settle limit after 'S' went out (less at most a timer tick) - not less, and not
     # for the read's own 30 s.
-    assert 0.9 <= time.monotonic() - started < 10.0
+    assert 0.9 <= time.monotonic() - started < device.options.settle_timeout_s + 2.0
     await device.disconnect()
 
 
@@ -1267,7 +1267,7 @@ async def test_should_a_balance_answer_a_stable_read_with_a_dynamic_value_it_is_
     assert await device.read("weight_g") == 3.0
     # The line was held for the settle limit after 'S' went out (less at most a timer tick), and
     # then for no longer.
-    assert 0.9 <= time.monotonic() - started < 10.0
+    assert 0.9 <= time.monotonic() - started < device.options.settle_timeout_s + 2.0
     await device.disconnect()
 
 

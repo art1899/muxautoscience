@@ -562,7 +562,8 @@ async def test_a_resynchronisation_of_the_protocols_own_has_the_same_time_limit(
     started = asyncio.get_running_loop().time()
     with pytest.raises(CommunicationError):
         await line.ask("TEMP?")
-    assert asyncio.get_running_loop().time() - started < 10
+    # Its resync_timeout_s and room for a slow machine: not the exchange's 20 s, nor any other limit.
+    assert asyncio.get_running_loop().time() - started < line.resync_timeout_s + 2.0
 
 
 async def test_a_transport_that_reads_lines_only_is_resynchronised_line_by_line() -> None:

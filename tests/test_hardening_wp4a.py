@@ -220,6 +220,8 @@ async def test_a_stop_command_of_another_capability_leaves_the_job_alone() -> No
         assert await run.wait(10)
         assert run.state is JobState.CANCELLED
         assert run.error is not None and run.error["code"] == "stopped"
+        # ... by that stop, and not by the one of the other capability before it.
+        assert run.error["message"] == f"rig_1.agitate was stopped by stop_agitating (job {stop.id})"
         assert stop.state is JobState.SUCCEEDED and rig.stops == 0
 
 
@@ -412,8 +414,9 @@ async def test_closing_does_not_wait_for_ever_for_a_job_that_does_not_give_way()
     loop = asyncio.get_running_loop()
     began = loop.time()
     await lab.close()
-    # 2 x stop_timeout_s (0.1 s) and room for a slow machine, not the minute of the command.
-    assert loop.time() - began < 10
+    # 2 x stop_timeout_s (0.1 s) and room for a slow machine, not the minute of the command - nor
+    # any other limit than the one configured.
+    assert loop.time() - began < 2 * lab.policy.stop_timeout_s + 2.0
     assert job.state is JobState.CANCELLED
     assert job.error is not None and "did not give way" in job.error["message"]
     assert "abandoned" in job.error["message"]

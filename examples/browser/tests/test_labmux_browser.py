@@ -307,7 +307,7 @@ async def test_the_console_answers_through_the_bridge(tmp_path: Path) -> None:
         assert signed[0]["status"] == 200
         cookie = dict(signed[0]["headers"])["set-cookie"].split(";")[0]
         session = json.loads(signed[1]["body"])
-        assert session["chat"]["available"] is False and "claude.ai" in " ".join(session["chat"]["remedies"])
+        assert session["chat"]["available"] is False and "duplicate button" in " ".join(session["chat"]["remedies"])
         reading = [["host", lb.ALLOWED_HOST], ["sec-fetch-site", "same-origin"], ["cookie", cookie]]
         lab = await call("GET", "/api/lab", headers=reading)
         assert len(json.loads(lab[1]["body"])["devices"]) == 11

@@ -404,7 +404,7 @@ async def test_the_server_hanging_up_mid_exchange_fails_now_and_on_every_later_c
         started = time.monotonic()
         with pytest.raises(CommunicationError) as info:
             await transport.get("/drop")
-        assert time.monotonic() - started < 10  # at once, not when the time limit expires
+        assert time.monotonic() - started < 5  # at once, not when the 10 s time limit expires
         assert not isinstance(info.value, CommandTimeoutError)
         assert "GET /drop: the connection to http://127.0.0.1" in info.value.message
         assert "rebooted" in (info.value.hint or "") and "reconnect" in (info.value.hint or "")
@@ -467,7 +467,7 @@ async def test_closing_the_transport_ends_a_request_in_progress_at_once() -> Non
         await transport.close()
         with pytest.raises(CommunicationError) as info:
             await task
-        assert time.monotonic() - started < 10  # at once, not when the time limit expires
+        assert time.monotonic() - started < 5  # at once, not when the 10 s time limit expires
         assert "closed during the request" in info.value.message
         assert not transport.is_open
 
@@ -1115,7 +1115,7 @@ async def test_closing_the_emulator_ends_a_request_in_progress_at_once_as_on_the
     with pytest.raises(CommunicationError, match="closed during the request"):
         async with asyncio.timeout(9):  # fail, rather than wait out timeout_s, without the fix
             await waiting
-    assert cancelled.is_set() and time.monotonic() - started < 10
+    assert cancelled.is_set() and time.monotonic() - started < 5  # not the 10 s time limit
     # Reconnected, the emulator is not held up by the request of the old session, and not lost.
     await transport.open()
     async with asyncio.timeout(10):
