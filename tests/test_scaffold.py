@@ -39,11 +39,6 @@ COMBINATIONS: dict[str, list[str]] = {
 }
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 def _tool(name: str) -> str:
     path = BIN / name
     if path.exists():

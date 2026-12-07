@@ -1,21 +1,51 @@
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import coarse_timers
 from labmux import CallContext, Lab, SafetyPolicy
 from labmux.safety.approval import ApprovalDecision, ApprovalRequest
 from toys import ToyHeaterShaker, ToyScale
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    # LABMUX_COARSE_TIMERS=<tick in seconds>: every event-loop timer ends on a tick, as on Windows
+    # (see tests/coarse_timers.py).  A value that cannot be used stops the run before it starts.
+    try:
+        coarse_timers.tick_from(os.environ)
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from None
+
+
+def pytest_report_header(config: pytest.Config) -> str | None:
+    tick = coarse_timers.tick_from(os.environ)
+    if tick is None:
+        return None
+    return (
+        f"coarse timers ({coarse_timers.VARIABLE}): every event-loop timeout ends on a "
+        f"{tick * 1000:g} ms tick - the event loop's timers only, not Windows"
+    )
+
+
+def backend() -> str | tuple[str, dict[str, Any]]:
+    """The anyio backend for every test: asyncio, with coarse timers if LABMUX_COARSE_TIMERS asks.
+
+    For a module that needs the fixture at a wider scope (``tests/test_driver_sila2.py``).
+    """
+    return coarse_timers.anyio_backend(os.environ)
+
+
 @pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
+def anyio_backend() -> str | tuple[str, dict[str, Any]]:
+    return backend()
 
 
 class Approver:

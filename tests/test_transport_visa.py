@@ -789,19 +789,24 @@ def test_missing_pyvisa_names_the_extra_to_install(monkeypatch: pytest.MonkeyPat
 async def test_open_that_hangs_is_given_up(sim: str, monkeypatch: pytest.MonkeyPatch) -> None:
     lib = library(sim)
     real_open = lib.open
-    entered = threading.Event()
+    entered, release = threading.Event(), threading.Event()
 
     def slow_open(*args: Any, **kwargs: Any) -> Any:
         entered.set()
-        time.sleep(0.15)
+        release.wait(5.0)  # hangs until the test lets it go
         return real_open(*args, **kwargs)
 
     monkeypatch.setattr(lib, "open", slow_open)
     transport = VisaTransport(resource=GPIB, backend=sim, open_timeout_s=0.04)
     started = time.monotonic()
-    with pytest.raises(CommunicationError) as info:
-        await transport.open()
-    assert time.monotonic() - started < 0.14  # did not wait for the VISA library
+    try:
+        with pytest.raises(CommunicationError) as info:
+            await transport.open()
+        # Given up at its limit (0.08 s), while the VISA library still hung: not released, and in
+        # well under a second - not 2 s later, and not after the library's own 5 s.
+        assert not release.is_set() and time.monotonic() - started < 1.0
+    finally:
+        release.set()
     assert entered.is_set()
     assert "did not answer within 0.08 s" in info.value.message
     assert info.value.hint

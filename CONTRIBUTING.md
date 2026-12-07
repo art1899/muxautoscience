@@ -104,6 +104,20 @@ says what it is for; error messages with a `hint` that tells the reader - often 
 sometimes an operator at two in the morning - what to do next; tests for the failure paths (timeouts,
 refusals, malformed replies, cancellation), since those are the ones that hurt in a lab.
 
+**No test may depend on a timer firing less than 50 ms late.** On Windows a wait with a timeout ends
+on a tick of the system timer, 15.6 ms apart, and a busy CI runner adds more: `asyncio.sleep(0.001)`
+can take 16 ms or longer there. A test that needs a timer to be punctual - a reply scripted to come
+50 ms before a 100 ms limit, a simulated step that must still be under way after a few milliseconds,
+a simulation run so fast that every late millisecond is a simulated second - passes on Linux and fails
+on Windows now and then. Wait for the thing the test checks rather than for a fixed time, and leave
+margins of a large multiple of 50 ms. To check, run the suite with every event-loop timer stretched
+to the next 50 ms tick (Linux and macOS; it emulates only the event loop's timers, not Windows - see
+`tests/coarse_timers.py`), as the CI job `coarse-timers` does:
+
+```bash
+LABMUX_COARSE_TIMERS=0.05 .venv/bin/python -m pytest tests -q
+```
+
 ## Adding a driver
 
 ```bash

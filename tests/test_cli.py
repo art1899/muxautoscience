@@ -49,11 +49,6 @@ agent:
 """
 
 
-@pytest.fixture
-def anyio_backend() -> str:
-    return "asyncio"
-
-
 @pytest.fixture(autouse=True)
 def instant_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     """The tests answer approval prompts at once (tests/test_chat.py covers the time a person needs to read)."""
