@@ -44,6 +44,13 @@ On your own computer, after the installation below:
 by sentence: describe a manual workflow in the chat, read the plan, approve it, see the results, save
 the automation under a name, reopen it and ask for a change.
 
+![The demonstration in the operator console: the chat, the approval card, the readings, the saved automation and its change](docs/img/demo/walkthrough.gif)
+
+This is a recording of that demonstration on the simulated bench, with a scripted stand-in for the
+model, not Claude. The GIF runs 2.5 times faster than [the video](docs/img/demo/walkthrough.mp4)
+(2 min 20 s, captioned); [docs/demo-runbook.md](docs/demo-runbook.md#the-recorded-walkthrough) says
+how it was made.
+
 ## Sixty seconds, no hardware
 
 You need Python 3.11 or newer. labmux has no package index release yet: install it from a copy of

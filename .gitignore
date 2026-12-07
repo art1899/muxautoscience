@@ -29,4 +29,4 @@ lab-state/
 .DS_Store
 
 # The demonstration lab of the dev container (.devcontainer/): its copy of the bench, state and saved automations
-demo/
+/demo/

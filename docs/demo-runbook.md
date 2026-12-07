@@ -207,6 +207,36 @@ Say this plainly in the video or its description:
   was not run while this runbook was written, and neither was a Codespace. The Codespaces steps
   follow the repository's `.devcontainer`, but they have not been tried on GitHub.
 
+## The recorded walkthrough
+
+[`img/demo/walkthrough.mp4`](img/demo/walkthrough.mp4) (1280 x 720 with a caption bar under the
+picture, about 2 min 20 s, no sound) shows the whole scenario above in the real console: the
+description of the manual workflow, the plan and its dry run, the approval card read from top to
+bottom and approved, the readings, the save dialog and the list of saved automations, **New chat**
+and **Modify** with the saved steps attached, the change, the second card and the second report.
+[`img/demo/walkthrough.gif`](img/demo/walkthrough.gif) is the same recording at half the width and
+2.5 times the speed, for the README.
+
+* The model in it is the scripted stand-in (`examples/demo/script.py`), not Claude. Every
+  instrument is simulated, at 100 times real time. The caption bar says both the whole time.
+* The console, the dry run, the approval card, the jobs and the saved file are the real labmux code.
+* The scientist's sentences are typed key by key at reading speed; the views rest for a few
+  seconds so that they can be read.
+* Added by the recording script, not by the console: the round pointer (a headless browser shows
+  none), a page zoom of 1.15 so that the text can be read at 1280 x 720, and the caption bar,
+  which ffmpeg adds under the picture after the recording.
+
+To record it again (Playwright with Chromium, and ffmpeg with the drawtext filter; no API key):
+
+```
+.venv/bin/python examples/demo/record.py
+```
+
+It writes `walkthrough.mp4`, `walkthrough.gif` and `walkthrough-poster.png` to `docs/img/demo/` and
+prints when each step begins. Its scratch files (the lab's copy, the raw video) go to `--work`
+(default `/tmp/labmux-demo-recording`). The readings are the same on every run; the job numbers
+and the clock times differ.
+
 ## Rehearse it yourself (no API key needed)
 
 ```

@@ -618,3 +618,37 @@ def test_tests_marked_hardware_run_only_when_asked_for(tmp_path: Path) -> None:
     assert "1 passed, 1 deselected" in default.stdout, default.stdout
     asked = _pytest(tmp_path, "-m", "hardware")
     assert asked.returncode == 1 and "ran without being asked for" in asked.stdout, asked.stdout
+
+
+def test_git_ignores_nothing_that_the_documents_and_the_dev_container_need() -> None:
+    """A file that exists here but that ``.gitignore`` matches is never committed: links to it break
+    for everyone else, and scripts that copy it fail.  (A rule ``demo/`` once matched ``examples/demo/``
+    and ``docs/img/demo/`` as well as the folder it was meant for.)
+    """
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout (a source distribution has no .gitignore to go wrong)")
+    kept_out = {"__pycache__", "lab-state", "automations"}  # caches and what a run leaves behind
+    wanted = [
+        path.relative_to(ROOT).as_posix()
+        for top in ("docs", "examples", ".devcontainer", "scripts")
+        for path in sorted((ROOT / top).rglob("*"))
+        if path.is_file()
+        and not kept_out & set(path.relative_to(ROOT).parts)
+        and not any(part.startswith(".") for part in path.relative_to(ROOT).parts[1:])
+    ]
+    assert "examples/demo/lab.yaml" in wanted and "docs/demo-runbook.md" in wanted
+    try:
+        answer = subprocess.run(
+            ["git", "check-ignore", "--stdin"],
+            input="\n".join(wanted),
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            timeout=30,
+            check=False,
+        )
+    except FileNotFoundError:
+        pytest.skip("git is not installed")
+    ignored = answer.stdout.split()
+    assert answer.returncode in (0, 1), answer.stderr
+    assert not ignored, f".gitignore matches files the repository must ship: {ignored}"

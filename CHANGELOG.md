@@ -238,6 +238,10 @@ This state was published early, for a demonstration. Left out, and to be done be
   plays it through the real console in a browser with a scripted stand-in for the model
   (`examples/demo/rehearse.py`). The rehearsal passes; the chat with a real model and a real
   Codespace were not tried.
+- A recorded walkthrough of that demonstration: `docs/img/demo/walkthrough.mp4` (2 min 20 s) and a
+  shorter `walkthrough.gif` in the README, recorded through the real console with the scripted
+  stand-in for the model by `examples/demo/record.py`; captions are added below the picture, and
+  the page is untouched except for a pointer the script draws.
 
 - [SAFETY.md](SAFETY.md), the pages under [docs/](docs/index.md), and the
   [examples](examples/README.md): the demo bench, every simulated instrument, a mixed real and
