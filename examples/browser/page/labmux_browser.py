@@ -12,15 +12,13 @@ a network and labmux's Anthropic API client would stand:
   sends, message by message (so the event streams stream).
 * :class:`PageClaudeBackend` is a labmux model backend
   (:mod:`labmux.agent.backend`) whose ``generate()`` asks Claude through the
-  page, by one of two ways the page chooses (``bridge.js``): inside a Claude
-  viewer, "sample" on the viewer's own Claude account; on an ordinary website,
-  the Claude API with the visitor's own API key (the page holds the key; this
-  module never sees it, only the reply).  Either way Claude cannot call
-  labmux's tools itself here, so it answers with one JSON object -
+  page (``bridge.js``): inside a Claude viewer, "sample" on the viewer's own
+  Claude account.  Claude cannot call labmux's tools itself here, so it
+  answers with one JSON object -
   ``{"say": ..., "calls": [{"tool": ..., "args": {...}}]}`` - and the backend
   turns ``calls`` into tool calls for labmux's agent loop, which runs them
   through the toolset with every check, approval and limit, exactly as it does
-  for any other backend.  Both ways get the same turns.
+  for any other backend.
 
 The module imports in plain CPython too (nothing here imports ``js`` or
 ``pyodide`` at module level), so its logic is tested outside the browser:
@@ -63,11 +61,10 @@ MAX_PROMPT_BYTES = 200 * 1024
 _SHORTENED_CHARS = 1500
 #: When the conversation outgrows MAX_PROMPT_BYTES, old tool results are shortened until it is under this share
 #: of it, and stay shortened: what is shortened then changes once per quarter of the limit, not on every call
-#: (each change alters an early turn, and with it the prefix the API's prompt cache can reuse).
+#: (each change alters an early turn of the conversation sent; between changes it only grows at its end).
 _SHORTEN_TO = 0.75
-#: The name of the model on each way until a reply names it (in the chat and the audit log).
+#: The name of the model until a reply names it (in the chat and the audit log).
 MODEL_ON_ACCOUNT = "claude-via-page"
-MODEL_ON_KEY = "claude-via-api-key"
 
 CLAUDE_UNAVAILABLE_REASON = (
     "Claude is not available in this view of the page, so the chat cannot answer here. To chat with "
@@ -108,12 +105,9 @@ def install_stand_ins() -> None:
 # -- Claude through the page ------------------------------------------------------------------------
 
 #: ``ask(request_json, on_text) -> reply_json``: one call to Claude through the page.  The request is
-#: ``{"id", "turns", "cache": {"lead", "tail"}}`` - ``lead``: where the constant instructions end in the
-#: first turn, ``tail``: how long the closing reminder at the end of the last turn is, both in UTF-16
-#: units (the API-key way puts its cache breakpoints there; the account way ignores them).  The reply is
-#: ``{"ok": true, "value", "tier", "route"?}`` (``tier``: the account way's tier, or the model's name on
-#: the API-key way, ``route`` ``"key"``) or ``{"ok": false, "code", "message", ...}``.  ``on_text``
-#: receives the WHOLE raw reply so far while it streams.
+#: ``{"id", "turns"}``.  The reply is ``{"ok": true, "value", "tier"}`` (``tier``: the model tier the
+#: page asked for) or ``{"ok": false, "code", "message", ...}``.  ``on_text`` receives the WHOLE raw reply
+#: so far while it streams.
 AskFunction = Callable[[str, Callable[[str], None]], Awaitable[str]]
 
 
@@ -176,11 +170,6 @@ _PERMANENT = {
 }
 _PERMANENT["not_declared"] = _PERMANENT["capability_disabled"]
 _PERMANENT["capability_removed"] = _PERMANENT["capability_disabled"]
-_PERMANENT["blocked_by_policy"] = (
-    "This copy of the page may not contact api.anthropic.com (its content security policy blocks it), so the "
-    "chat cannot ask Claude with an API key here; nothing was sent. Open the page from a site that allows it. "
-    "Everything else here works without the chat: the devices, approvals, the emergency stop and the jobs."
-)
 
 _AGAIN = "Nothing from that reply was run. Send your message again in a moment."
 
@@ -285,11 +274,6 @@ def _instructions(system: str, tools: Sequence[Any]) -> str:
 
 
 _REMINDER = '\n\n(Reply with one JSON object: {"say": "...", "calls": [...]}.)'
-
-
-def _utf16(text: str) -> int:
-    """The length of ``text`` as JavaScript counts it (UTF-16 code units)."""
-    return len(text.encode("utf-16-le")) // 2
 
 
 @dataclass
@@ -465,14 +449,10 @@ def _backend_class() -> type:
                 except Exception:  # a sink must not raise; neither may this
                     pass
 
-            # Where the constant part of the first turn ends and where the closing reminder starts.
-            cache = {"lead": _utf16(_instructions(self.system, self.tools)), "tail": _utf16(_REMINDER)}
             self.channel.calls += 1
             try:
                 answer = json.loads(
-                    await self.channel.ask(
-                        json.dumps({"id": request_id, "turns": turns, "cache": cache}), on_text
-                    )
+                    await self.channel.ask(json.dumps({"id": request_id, "turns": turns}), on_text)
                 )
             except asyncio.CancelledError:
                 self.channel.abort(request_id)
@@ -497,10 +477,7 @@ def _backend_class() -> type:
                 sink.discard("the reply is shown again as it was received")
                 if say:
                     sink.text(say)
-            if answer.get("route") == "key":
-                model = f"{answer.get('tier') or 'claude'} (your API key, via the page)"
-            else:
-                model = f"claude-via-page, {answer.get('tier') or 'default'} tier"
+            model = f"{MODEL_ON_ACCOUNT}, {answer.get('tier') or 'default'} tier"
             # No await from here on: the history changes in one go (rule 1).
             self._entries.append(
                 _Entry(
@@ -528,7 +505,7 @@ def _backend_class() -> type:
             """The turns to send; ``None`` if they do not fit even with every tool result shortened.
 
             The results shortened earlier stay shortened (the turns of the conversation so far do not
-            change, so the API's prompt cache can go on reading them).  Only when the conversation
+            change from call to call).  Only when the conversation
             outgrows :data:`MAX_PROMPT_BYTES` are more shortened, oldest first, until it is under
             ``_SHORTEN_TO`` of it.
             """
@@ -582,67 +559,11 @@ def _backend_class() -> type:
             if code in _PERMANENT:
                 self.channel.blocked = (code, _PERMANENT[code])
                 return ModelReply("error", detail=_PERMANENT[code], model=self.model)
-            status = answer.get("status")
-            answered = f" (the API answered {status})" if isinstance(status, int) else ""
-            if code == "no_key":
-                detail = (
-                    "Claude has not been asked: this page has no Anthropic API key yet. Enter one in the dialog "
-                    "that opened (the button 'Enter API key' at the bottom of the page opens it again), then send "
-                    "your message again. The key stays in this browser and is sent only to api.anthropic.com."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
-            if code == "key_rejected":
-                detail = (
-                    f"Claude did not answer: the API did not accept your API key{answered} - it is mistyped, "
-                    "revoked or deleted. Enter another key with the button at the bottom of the page, then send "
-                    "your message again."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
-            if code == "key_unsendable":
-                detail = (
-                    "Claude has not been asked: the API key holds characters that a request cannot carry (for "
-                    "example curly quotes copied with it), so nothing was sent. Paste the key again in the dialog "
-                    "that opened, then send your message again."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
-            if code == "key_not_allowed":
-                which = str(answer.get("model") or "the chosen model")
-                detail = (
-                    f"Claude did not answer: your API key may not use {which}{answered} - the key's organization "
-                    "or workspace is not allowed to, or does not have that model. Choose another model at the "
-                    "bottom of the page, or check the key's workspace in the Claude Console, then send your "
-                    "message again."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
-            if code == "billing":
-                detail = (
-                    f"Claude did not answer: the account of your API key cannot be charged{answered}. Check its "
-                    "billing in the Claude Console, then send your message again."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
-            if code == "overloaded":
-                detail = f"Claude's service is overloaded or had an error just now{answered}. {_AGAIN}"
-                return ModelReply("error", detail=detail, model=self.model)
-            if code == "unreachable":
-                detail = (
-                    "The page could not reach api.anthropic.com: there is no network connection, or something "
-                    "between this browser and the API stopped the request. Nothing was run. Check the connection, "
-                    "then send your message again."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
-            if code == "sdk_unavailable":
-                detail = (
-                    f"The page could not load its Claude API library ({said or 'no reason given'}), so Claude was "
-                    "not asked. Reload the page, then send your message again."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
             if code == "rate_limited":
                 reason = answer.get("reason")
                 why = (
                     "your Claude usage limit has been reached"
                     if reason == "usage_limit"
-                    else "the spending limit of your API key's account has been reached"
-                    if reason == "spend_limit"
                     else "too many requests to Claude from this page or your account just now"
                 )
                 detail = (
@@ -673,30 +594,10 @@ def _backend_class() -> type:
                 detail += "run. Send your message again (for example 'Go on'); if it keeps happening, "
                 detail += "press New chat."
                 return ModelReply("error", detail=detail, model=self.model)
-            if code == "truncated":
-                limit = answer.get("max_tokens")
-                where = (
-                    f"the page's limit of {limit} tokens"
-                    if isinstance(limit, int)
-                    else "the page's token limit"
-                )
-                detail = (
-                    f"Claude's reply was cut off at {where} before it was complete, so nothing from it was run. "
-                    "Asking the same again would likely be cut off again: ask for a smaller step (for example "
-                    "one part of the plan at a time), or press New chat."
-                )
-                return ModelReply("error", detail=detail, model=self.model)
             if code == "empty_completion":
                 detail = "Claude gave an empty answer. Send your message again, perhaps in other words."
                 return ModelReply("error", detail=detail, model=self.model)
             if code == "cancelled":
-                if answer.get("reason") == "key_changed":
-                    detail = (
-                        "The question to Claude was stopped: the API key was forgotten or replaced while Claude "
-                        "was being asked, and the page sends nothing more with a key that is no longer in use. "
-                        "Nothing from it was run. Send your message again (with a key)."
-                    )
-                    return ModelReply("error", detail=detail, model=self.model)
                 return ModelReply("error", detail="The question to Claude was cancelled.", model=self.model)
             if code in ("invalid_request", "transform_error", "queue_overflow"):
                 detail = f"The page's request to Claude was refused as malformed ({said}). This is a bug in "
@@ -824,16 +725,13 @@ async def start(
     abort: Callable[[str], None] | None = None,
     unavailable_reason: str = CLAUDE_UNAVAILABLE_REASON,
     saved_json: str = "{}",
-    route: str = "account",
 ) -> PageLab:
     """Build and start the demo bench in ``bench_dir`` (its ``lab.yaml``) and its console.
 
     :param token: the console's operator token (the page made it and signs in with it).
-    :param ask: the page's way to Claude, or ``None`` when Claude is not available in this view.  On the
-        API-key way the page gives it also before a key is entered (a message then says what to do).
+    :param ask: the page's way to Claude, or ``None`` when Claude is not available in this view (the console
+        then shows ``unavailable_reason`` and :data:`CLAUDE_UNAVAILABLE_REMEDIES` instead of a chat).
     :param saved_json: ``{name: yaml text}`` of automations saved in an earlier visit, restored first.
-    :param route: the page's way to Claude, ``"account"`` or ``"key"``: names the model in the chat and the
-        audit log until a reply names it (:data:`MODEL_ON_ACCOUNT`, :data:`MODEL_ON_KEY`).
     """
     install_stand_ins()
     from labmux import Toolset
@@ -862,8 +760,7 @@ async def start(
     factory = None
     if channel is not None:
         backend = _backend_class()
-        model = MODEL_ON_KEY if route == "key" else MODEL_ON_ACCOUNT
-        factory = lambda: backend(channel, model=model)  # noqa: E731 - one fresh backend per chat
+        factory = lambda: backend(channel)  # noqa: E731 - one fresh backend per chat
     app = create_app(
         lab,
         toolset,

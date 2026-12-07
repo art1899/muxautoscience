@@ -34,12 +34,6 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, int
     return out, build.build(REPO, out)
 
 
-@pytest.fixture(scope="module")
-def built_web(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, int]]:
-    out = tmp_path_factory.mktemp("built-web") / "site"
-    return out, build.build(REPO, out, target="web")
-
-
 def test_the_site_ships_labmux_whole_and_nothing_the_viewer_would_not_serve(
     built: tuple[Path, dict[str, int]],
 ) -> None:
@@ -242,81 +236,22 @@ def test_a_moved_source_stops_the_build(tmp_path: Path) -> None:
         build.build(fake, tmp_path / "out")
 
 
-# -- the two targets --------------------------------------------------------------------------------
+# -- one way to Claude: the viewer's ------------------------------------------------------------------
 
 
-def test_the_artifact_target_ships_no_claude_api_library_and_names_none(
-    built: tuple[Path, dict[str, int]],
-) -> None:
+def test_the_site_ships_no_claude_api_library_and_no_api_key_way(built: tuple[Path, dict[str, int]]) -> None:
     out, sizes = built
     assert not [name for name in sizes if name.startswith("vendor/") or "anthropic-sdk" in name]
     for name in sizes:
         if name.endswith((".html", ".js", ".css", ".txt")) and not name.startswith("pyodide/"):
             text = (out / name).read_text(encoding="utf-8")
             assert "vendor/" not in text and "anthropic-sdk" not in text, name
+            assert "api.anthropic.com" not in text and "API key" not in text, name
     html = (out / "index.html").read_text()
     assert "page-key-dialog" not in html and "page-key-button" not in html and 'id="page-model"' not in html
-    assert build.VIEWER_NOTE in html  # shown inside a viewer
+    assert "page-claude-note" not in html
     assert "Content-Security-Policy" not in html  # the viewer sets its own
-    assert build.SDK_LINE in (out / "bridge.js").read_text()  # the library's name left empty
-
-
-def test_the_web_target_ships_the_library_with_its_licences(built_web: tuple[Path, dict[str, int]]) -> None:
-    out, sizes = built_web
-    info = json.loads((ROOT / "sdk/dist/bundle.json").read_text())
-    pinned = json.loads((ROOT / "sdk/package.json").read_text())
-    assert info["sdk"] == pinned["dependencies"]["@anthropic-ai/sdk"]
-    assert info["esbuild"] == pinned["devDependencies"]["esbuild"]
-    module = (out / build.SITE_SDK).read_bytes()
-    assert hashlib.sha256(module).hexdigest() == info["sha256"]
-    assert module.decode("utf-8").count("\nexport {") == 1  # one ES module
-    licences = (out / build.SITE_SDK_LICENCES).read_text()
-    for package in info["packages"]:
-        assert f"{package['name']} {package['version']}" in licences
-    assert "Apache License" in licences and "@anthropic-ai/sdk " + info["sdk"] in licences
-    notices = (out / "THIRD-PARTY-NOTICES.txt").read_text()
-    assert f"@anthropic-ai/sdk {info['sdk']}" in notices and build.SITE_SDK in notices
-    html = (out / "index.html").read_text()
-    assert "page-key-dialog" in html and "page-key-button" in html and "Remember in this browser" in html
-    assert "<form" not in html.split("page-key-dialog", 1)[1].split("</dialog>", 1)[0]
-    # Its own content security policy, first in <head>: everything loaded from its own address, connections to it
-    # and to the Claude API only (tests/test_page_key.py checks that Chromium enforces it).
-    head = html.split("<head>", 1)[1]
-    assert head.lstrip().startswith('<meta charset="utf-8">\n' + build.WEB_POLICY)
-    assert html.count("Content-Security-Policy") == 1
-    directives = dict(part.strip().split(" ", 1) for part in build.WEB_CSP.split(";"))
-    assert directives["default-src"] == "'self'"
-    assert directives["connect-src"] == "'self' blob: https://api.anthropic.com"
-    assert directives["object-src"] == "'none'" and directives["form-action"] == "'none'"
-    # Every directive that names addresses names only the page's own and, for connections, the Claude API.
-    assert not [d for d, v in directives.items() if "https:" in v.replace("https://api.anthropic.com", "")]
-    assert not [d for d, v in directives.items() if d != "connect-src" and "api.anthropic.com" in v]
-    assert 'id="page-key-origin"' in html and "where other pages at that address could read it" in html
-    bridge = (out / "bridge.js").read_text()
-    assert f'const SDK_MODULE = "{build.SITE_SDK}";' in bridge and build.SDK_LINE not in bridge
-    # Nothing but the library itself is added: the rest is the artifact build's.
-    assert {name for name in sizes if not name.startswith("vendor/")} >= {
-        "index.html",
-        "bridge.js",
-        "python.json",
-    }
-    manifest = json.loads((out / "manifest.json").read_text())
-    assert not [path for path, _ in manifest["downloads"] if "vendor/" in path]  # not downloaded at start
-
-
-def test_the_web_target_without_node_says_so_plainly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sdk = tmp_path / "sdk"
-    sdk.mkdir()
-    shutil.copy(ROOT / "sdk/package.json", sdk / "package.json")
-    monkeypatch.setattr(build.shutil, "which", lambda name: None)
-    with pytest.raises(build.BuildError, match="node or npm was not found on PATH"):
-        build.build(REPO, tmp_path / "out", target="web", sdk_dir=sdk)
-    assert not (tmp_path / "out").exists()  # nothing written
-
-
-def test_an_unknown_target_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(build.BuildError, match="unknown target"):
-        build.build(REPO, tmp_path / "out", target="website")
+    assert 'id="page-tier"' in html and 'id="page-claude-status"' in html
 
 
 def test_the_repository_is_the_one_that_holds_this_folder(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -336,8 +271,8 @@ def test_a_folder_that_is_not_a_labmux_tree_is_refused(tmp_path: Path) -> None:
     assert not (tmp_path / "out").exists()
 
 
-def test_each_target_has_its_own_default_folder() -> None:
-    assert build.default_out("artifact") == ROOT / "site" and build.default_out("web") == ROOT / "site-web"
+def test_the_site_goes_to_its_own_folder_by_default() -> None:
+    assert build.default_out() == ROOT / "site"
 
 
 # -- the runtime download ---------------------------------------------------------------------------
@@ -390,15 +325,7 @@ def test_fetch_runtime_checks_every_file_and_skips_what_is_there(
 
 
 #: What this folder's source is (README "Layout"); everything else in it must be ignored by git.
-SOURCE = {".gitignore", "README.md", "build.py", "page", "sdk", "tools", "tests"}
-SDK_SOURCE = {
-    "sdk/.gitignore",
-    "sdk/.npmrc",
-    "sdk/bundle.mjs",
-    "sdk/entry.js",
-    "sdk/package-lock.json",
-    "sdk/package.json",
-}
+SOURCE = {".gitignore", "README.md", "build.py", "page", "tools", "tests"}
 #: No source file is near this size (the largest, page/bridge.js, is under 100 KB): a larger one is a built or
 #: downloaded file that .gitignore lets through.
 LARGEST = 300 * 1024
@@ -426,13 +353,11 @@ def test_git_would_commit_the_source_and_nothing_else() -> None:
         for name in done.stdout.split("\0")
         if name and (build.REPO_ROOT / name).exists()  # a tracked file deleted from the working tree is gone
     ]
-    assert {"build.py", "README.md", "page/bridge.js", "sdk/package-lock.json"} <= {
+    assert {"build.py", "README.md", "page/bridge.js", "tools/fetch_runtime.py"} <= {
         f.as_posix() for f in files
     }
     stray = sorted(f.as_posix() for f in files if f.parts[0] not in SOURCE)
     assert stray == [], f"not source, and not ignored by git: {stray}"
-    sdk = {f.as_posix() for f in files if f.parts[0] == "sdk"}
-    assert sdk <= SDK_SOURCE, f"in sdk/, not source and not ignored by git: {sorted(sdk - SDK_SOURCE)}"
     caches = [f.as_posix() for f in files if "__pycache__" in f.parts or f.suffix in (".pyc", ".pyo")]
     assert caches == []
     large = [
@@ -454,11 +379,11 @@ def test_the_readme_lists_each_tool_and_the_source_names_no_machine_of_its_own()
     machine = re.compile(r"(?<![\w.])/(?:opt|root|usr/local|home(?!/pyodide/)|mnt|tmp/claude)/[\w.-]")
     found = [
         f"{path.relative_to(ROOT).as_posix()}: {match.group(0)}"
-        for folder in ("page", "tools", "tests", "sdk")
+        for folder in ("page", "tools", "tests")
         for path in sorted((ROOT / folder).rglob("*"))
         if path.is_file()
-        and path.suffix in (".py", ".js", ".mjs", ".json", ".md", ".css")
-        and not {"node_modules", "dist", "__pycache__"} & set(path.parts)
+        and path.suffix in (".py", ".js", ".json", ".md", ".css")
+        and "__pycache__" not in path.parts
         for match in machine.finditer(path.read_text(encoding="utf-8", errors="replace"))
     ]
     found += [
@@ -469,15 +394,11 @@ def test_the_readme_lists_each_tool_and_the_source_names_no_machine_of_its_own()
 
 
 def test_git_ignores_what_is_built_downloaded_or_cached_here() -> None:
-    """Also when they do not exist yet: the built sites, Pyodide's files, what npm installs and builds."""
+    """Also when they do not exist yet: the built site (and others built beside it), Pyodide's files, caches."""
     generated = [
         "site/index.html",
-        "site-web/vendor/anthropic-sdk.js",
         "site-elsewhere/index.html",
         "runtime/pyodide-0.29.0/pyodide.asm.wasm",
-        "sdk/node_modules/@anthropic-ai/sdk/package.json",
-        "sdk/dist/anthropic-sdk.js",
-        "sdk-research/notes.txt",
         "tests/__pycache__/test_build.cpython-313.pyc",
         ".pytest_cache/README.md",
         "scratch/out.png",
@@ -487,7 +408,13 @@ def test_git_ignores_what_is_built_downloaded_or_cached_here() -> None:
     assert done.returncode in (0, 1), done.stderr
     ignored = set(done.stdout.split())
     assert [name for name in generated if f"{HERE_IN_REPO}/{name}" not in ignored] == []
-    source = ["build.py", "README.md", "page/bridge.js", "sdk/package-lock.json", "tools/fetch_runtime.py"]
+    source = [
+        "build.py",
+        "README.md",
+        "page/bridge.js",
+        "tests/stubs/claude_demo.js",
+        "tools/fetch_runtime.py",
+    ]
     done = _git(
         "check-ignore", "--no-index", "--stdin", stdin="\n".join(f"{HERE_IN_REPO}/{name}" for name in source)
     )
@@ -501,18 +428,14 @@ def _rules(gitignore: Path) -> list[str]:
 
 def test_the_source_distribution_leaves_out_what_git_ignores_here() -> None:
     """hatch, which builds labmux's source distribution, reads only the top-level .gitignore: pyproject.toml
-    repeats this folder's rules, or an sdist built after a build of the page would carry tens of MB of it."""
+    repeats this folder's rules, or an sdist built after a build of the page would carry tens of MB of it.
+    And every rule there for this folder is one of this folder's (none is left over from a folder that is gone)."""
     with (build.REPO_ROOT / "pyproject.toml").open("rb") as handle:
         sdist = tomllib.load(handle)["tool"]["hatch"]["build"]["targets"]["sdist"]
     exclude = set(sdist.get("exclude", []))
     read_by_hatch = set(_rules(build.REPO_ROOT / ".gitignore"))  # rules without a slash inside hold anywhere
-    missing = [
-        f"{folder}/{rule}"
-        for folder, gitignore in (
-            (HERE_IN_REPO, ROOT / ".gitignore"),
-            (f"{HERE_IN_REPO}/sdk", ROOT / "sdk" / ".gitignore"),
-        )
-        for rule in _rules(gitignore)
-        if rule not in read_by_hatch and f"{folder}/{rule}" not in exclude
-    ]
+    rules = [f"{HERE_IN_REPO}/{rule}" for rule in _rules(ROOT / ".gitignore") if rule not in read_by_hatch]
+    missing = [rule for rule in rules if rule not in exclude]
     assert missing == [], f"add to [tool.hatch.build.targets.sdist] exclude in pyproject.toml: {missing}"
+    extra = sorted(rule for rule in exclude if rule.startswith(HERE_IN_REPO + "/") and rule not in rules)
+    assert extra == [], f"not a rule of {HERE_IN_REPO}/.gitignore; remove from pyproject.toml: {extra}"

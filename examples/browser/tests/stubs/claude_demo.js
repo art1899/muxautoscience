@@ -8,10 +8,6 @@
 // run and the report.  Like the real thing it is memoryless: every decision is
 // taken from the turns of the call.  Every call is recorded in
 // window.__claudeStub.calls for the tests.
-//
-// The same replies play the Claude API for the API-key way (tests/claude_api_stand_in.py): there this
-// file is loaded into a separate helper page with window.__claudeStubDecideOnly set, and it then only
-// offers its decisions as window.__claudeDemoDecide(turns) - no window.claude.
 (() => {
   const PROTOCOL_NAME = "Dye dilution series, row A";
   const SECOND_NAME = "Dye dilution series, row A, 12 wells, shaken";
@@ -222,11 +218,6 @@
       };
     }
     return { say: "STUB: no rule for " + tool, calls: [] };
-  }
-
-  if (window.__claudeStubDecideOnly) {
-    window.__claudeDemoDecide = decide;
-    return;
   }
 
   const record = { calls: [] };

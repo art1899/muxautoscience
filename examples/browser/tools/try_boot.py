@@ -1,12 +1,11 @@
 """Start the built page in Chromium and report how the start went.
 
-    python examples/browser/tools/try_boot.py SITE [SCREENSHOT.png] [--plain] [--viewer]
+    python examples/browser/tools/try_boot.py SITE [SCREENSHOT.png] [--viewer]
 
-By default the page is served the way the claude.ai viewer serves an artifact (tools/viewer_like_server.py:
-its content security policy, only the kinds of file it serves); ``--plain`` serves it as an ordinary website
-(the web build on GitHub Pages).  ``--viewer`` puts a stand-in for the viewer's window.claude into the page
-(tests/stubs/claude_demo.js).  Any request to api.anthropic.com is stopped in the browser and listed: this
-script never talks to the real Claude API.
+The page is served the way the claude.ai viewer serves an artifact (tools/viewer_like_server.py: its content
+security policy, only the kinds of file it serves).  ``--viewer`` puts a stand-in for the viewer's
+window.claude into the page (tests/stubs/claude_demo.js).  Any request to api.anthropic.com is stopped in the
+browser and listed (the page makes none): this script never talks to the Claude API.
 """
 
 from __future__ import annotations
@@ -25,9 +24,8 @@ from viewer_like_server import serve  # noqa: E402
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 SITE = Path(args[0]).resolve()
 SHOT = args[1] if len(args) > 1 else ""
-PLAIN = "--plain" in sys.argv
 VIEWER = "--viewer" in sys.argv
-server = serve(SITE, 0, plain=PLAIN)
+server = serve(SITE, 0)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 base = f"http://127.0.0.1:{server.server_address[1]}/"
 with sync_playwright() as pw:
@@ -59,12 +57,7 @@ with sync_playwright() as pw:
     )
     page.goto(base)
     ok = page.evaluate("() => window.labmuxPage.ready")
-    print(
-        "served as:",
-        "an ordinary website" if PLAIN else "the viewer serves an artifact",
-        "| window.claude stand-in:",
-        VIEWER,
-    )
+    print("served as the viewer serves an artifact | window.claude stand-in:", VIEWER)
     print("ready:", ok)
     print(
         "timings:",
@@ -80,12 +73,6 @@ with sync_playwright() as pw:
     print("error box:", page.locator("#page-boot-error").inner_text() if not ok else "")
     print("way to Claude:", page.evaluate("() => window.labmuxPage.claudeRoute()"))
     print("footer:", page.locator("#page-claude-status").inner_text())
-    note = page.locator("#page-claude-note")
-    print("viewer note:", note.inner_text() if note.count() and note.is_visible() else "(not shown)")
-    print(
-        "key button:",
-        page.locator("#page-key-button").count() and page.locator("#page-key-button").is_visible(),
-    )
     print("requests to other addresses:", requests)
     print("stopped requests to api.anthropic.com:", stopped)
     print("console:", console[:12])

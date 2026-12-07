@@ -679,8 +679,8 @@ def test_git_ignores_nothing_that_the_documents_and_the_dev_container_need() -> 
     for everyone else, and scripts that copy it fail.  (A rule ``demo/`` once matched ``examples/demo/``
     and ``docs/img/demo/`` as well as the folder it was meant for.)
 
-    The browser demonstration's own ``.gitignore`` files keep its built sites and downloads out
-    (``examples/browser/site/``, ``runtime/``, ``sdk/node_modules/``, ...); what they match inside that
+    The browser demonstration's own ``.gitignore`` keeps its built sites and downloads out
+    (``examples/browser/site/``, ``runtime/``, ...); what it matches inside that
     folder is checked by its own tests (``examples/browser/tests/test_build.py``), not here.  Every
     other rule is checked here, also for files in that folder.
     """

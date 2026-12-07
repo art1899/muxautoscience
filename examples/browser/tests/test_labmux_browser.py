@@ -139,9 +139,9 @@ async def test_oldest_tool_results_are_shortened_first(monkeypatch: pytest.Monke
     assert again.count("shortened by the page") == 2 and again.startswith(sent[: -len(lb._REMINDER)])
 
 
-async def test_past_the_limit_most_calls_can_reuse_the_cached_conversation() -> None:
-    """What is shortened changes in batches, not on every call: each change alters an early turn, so the prompt
-    cache cannot reuse what the previous call wrote (and the visitor's key pays for writing it again)."""
+async def test_past_the_limit_most_calls_send_the_previous_conversation_unchanged() -> None:
+    """What is shortened changes in batches, not on every call: between batches each call sends what the previous
+    one sent, with only the new end added; each change alters an early turn."""
     replies = [{"say": "", "calls": [{"tool": "get_job", "args": {}}]} for _ in range(70)]
     page = FakePage(replies)
     backend = make(page)
@@ -154,7 +154,7 @@ async def test_past_the_limit_most_calls_can_reuse_the_cached_conversation() -> 
     sent = ["".join(t["role"] + t["content"] for t in turns) for turns in page.sent]
     assert all(len(text.encode("utf-8")) <= lb.MAX_PROMPT_BYTES + 100 for text in sent)
     shortened = sum("shortened by the page" in text for text in sent)
-    # The part of a call before its closing reminder is what the page marks for the cache.
+    # The part of a call before its closing reminder, sent again unchanged by the next call.
     broken = sum(
         not after.startswith(before[: -len(lb._REMINDER)]) for before, after in itertools.pairwise(sent)
     )
@@ -199,31 +199,26 @@ def test_partial_say() -> None:
     ("code", "stop", "words"),
     [
         ("not_granted", "error", "reload the page and allow it"),
-        ("rate_limited", "error", "Wait a little"),
+        ("sampling_disabled", "error", "not available to this page for your account or organization"),
+        ("capability_disabled", "error", "click the duplicate button on the top left drop down menu"),
+        ("not_declared", "error", "click the duplicate button on the top left drop down menu"),
+        ("capability_removed", "error", "click the duplicate button on the top left drop down menu"),
+        ("rate_limited", "error", "too many requests to Claude from this page or your account just now"),
+        ("rate_limited:usage_limit", "error", "your Claude usage limit has been reached"),
         ("refused", "refusal", "Rephrase"),
         ("prompt_too_large", "context_full", "New chat"),
+        ("session_expired", "error", "Sign in to claude.ai again"),
         ("invalid_json", "error", "not the one JSON object"),
-        ("upstream_error", "error", "Send your message again"),
-        ("something_new", "error", "Send your message again"),
-        # The API-key way's own codes (bridge.js).
-        ("no_key", "error", "this page has no Anthropic API key yet"),
-        ("key_rejected", "error", "did not accept your API key (the API answered 403)"),
-        ("key_not_allowed", "error", "may not use claude-opus-5-5 (the API answered 403)"),
-        ("billing", "error", "cannot be charged"),
-        ("overloaded", "error", "overloaded or had an error just now (the API answered 403)"),
-        ("unreachable", "error", "could not reach api.anthropic.com"),
-        ("blocked_by_policy", "error", "may not contact api.anthropic.com"),
-        ("sdk_unavailable", "error", "could not load its Claude API library (m)"),
+        ("empty_completion", "error", "Claude gave an empty answer"),
         ("cancelled", "error", "cancelled"),
-        ("key_unsendable", "error", "holds characters that a request cannot carry"),
-        ("truncated", "error", "cut off at the page's limit of 64000 tokens"),
-        ("cancelled:key_changed", "error", "the API key was forgotten or replaced"),
+        ("invalid_request", "error", "refused as malformed (m)"),
+        ("upstream_error", "error", "Send your message again"),
+        ("something_new", "error", "Claude could not be reached, or its answer broke off (m)."),
     ],
 )
 async def test_rejections_become_replies_with_a_remedy(code: str, stop: str, words: str) -> None:
     code, _, reason = code.partition(":")
-    answer = {"ok": False, "code": code, "message": "m", "status": 403, "model": "claude-opus-5-5"}
-    answer |= {"max_tokens": 64000} if code == "truncated" else {}
+    answer = {"ok": False, "code": code, "message": "m"}
     answer |= {"reason": reason} if reason else {}
     page = FakePage([answer])
     backend = make(page)
@@ -307,7 +302,9 @@ async def test_the_console_answers_through_the_bridge(tmp_path: Path) -> None:
         assert signed[0]["status"] == 200
         cookie = dict(signed[0]["headers"])["set-cookie"].split(";")[0]
         session = json.loads(signed[1]["body"])
-        assert session["chat"]["available"] is False and "duplicate button" in " ".join(session["chat"]["remedies"])
+        assert session["chat"]["available"] is False and "duplicate button" in " ".join(
+            session["chat"]["remedies"]
+        )
         reading = [["host", lb.ALLOWED_HOST], ["sec-fetch-site", "same-origin"], ["cookie", cookie]]
         lab = await call("GET", "/api/lab", headers=reading)
         assert len(json.loads(lab[1]["body"])["devices"]) == 11
@@ -330,12 +327,12 @@ async def test_the_console_answers_through_the_bridge(tmp_path: Path) -> None:
         await page_lab.lab.close()
 
 
-@pytest.mark.parametrize(("route", "name"), [("account", "claude-via-page"), ("key", "claude-via-api-key")])
-async def test_each_way_names_its_model_until_a_reply_does(tmp_path: Path, route: str, name: str) -> None:
+async def test_the_model_is_named_until_a_reply_does(tmp_path: Path) -> None:
     """In the chat while a reply streams, on every failure, and in the audit log (the actor)."""
     shutil.copy(REPO / "examples/demo/lab.yaml", tmp_path / "lab.yaml")
-    page = FakePage([{"ok": False, "code": "unreachable", "message": "m"}])
-    page_lab = await lb.start(str(tmp_path), "t" * 32, ask=page.ask, abort=page.abort, route=route)
+    page = FakePage([{"ok": False, "code": "upstream_error", "message": "m"}])
+    page_lab = await lb.start(str(tmp_path), "t" * 32, ask=page.ask, abort=page.abort)
+    name = "claude-via-page"
     try:
         backend = page_lab.app.state.console.chats._factory()  # what each new chat gets
         assert backend.model == name
@@ -347,8 +344,8 @@ async def test_each_way_names_its_model_until_a_reply_does(tmp_path: Path, route
         await page_lab.lab.close()
 
 
-async def test_a_policy_block_holds_for_the_view() -> None:
-    page = FakePage([{"ok": False, "code": "blocked_by_policy", "message": "m"}])
+async def test_a_view_without_claude_holds_for_the_view() -> None:
+    page = FakePage([{"ok": False, "code": "capability_disabled", "message": "m"}])
     channel = lb.ClaudeChannel(page.ask, page.abort)
     backend = lb.PageClaudeBackend(channel)
     await backend.start(system="s", tools=[])
@@ -359,56 +356,33 @@ async def test_a_policy_block_holds_for_the_view() -> None:
         lb.PageClaudeBackend(channel)
 
 
-async def test_a_rate_limit_from_the_api_key_way_names_the_spending_limit() -> None:
-    page = FakePage([{"ok": False, "code": "rate_limited", "message": "m", "reason": "spend_limit"}])
-    backend = make(page)
-    await backend.start(system="s", tools=[])
-    backend.add_user_text("hi")
-    reply = await backend.generate()
-    assert "spending limit of your API key's account" in reply.detail and "does not try again" in reply.detail
-
-
-async def test_the_request_says_where_the_constant_part_ends_and_the_reminder_starts() -> None:
-    """In UTF-16 units, as the page counts: a character outside the BMP counts twice."""
-
+async def test_the_request_carries_the_turns_and_nothing_else() -> None:
     class Recording(FakePage):
         async def ask(self, request_json: str, on_text: Any) -> str:
             self.requests.append(json.loads(request_json))
             return await super().ask(request_json, on_text)
 
-    page = Recording([{"say": "One.", "calls": []}, {"say": "Two.", "calls": []}])
+    page = Recording([{"say": "One.", "calls": []}])
     page.requests = []  # type: ignore[attr-defined]
     backend = make(page)
-    system = "Lab rules \U0001f9ea: be careful."
-    await backend.start(system=system, tools=[])
-    backend.add_user_text("first \U0001f600")
+    await backend.start(system="s", tools=[])
+    backend.add_user_text("hi")
     await backend.generate()
-    backend.add_user_text("second")
-    await backend.generate()
-    for request in page.requests:  # type: ignore[attr-defined]
-        turns, cache = request["turns"], request["cache"]
-        first, last = turns[0]["content"].encode("utf-16-le"), turns[-1]["content"].encode("utf-16-le")
-        lead = first[: 2 * cache["lead"]].decode("utf-16-le")
-        assert lead == lb._instructions(system, []) and lead.endswith(
-            "THE TOOLS (name: description, then the JSON Schema of its args):\n"
-        )
-        assert last[len(last) - 2 * cache["tail"] :].decode("utf-16-le") == lb._REMINDER
-    # The constant part is the same in every call of a conversation.
-    leads = [r["turns"][0]["content"][: len(lb._instructions(system, []))] for r in page.requests]  # type: ignore[attr-defined]
-    assert leads[0] == leads[1]
+    [request] = page.requests  # type: ignore[attr-defined]
+    assert set(request) == {"id", "turns"} and request["turns"] == page.sent[0]
 
 
-async def test_a_reply_by_the_api_key_way_names_its_model() -> None:
-    class KeyPage(FakePage):
+async def test_a_reply_names_the_tier_it_was_asked_with() -> None:
+    class QuickPage(FakePage):
         async def ask(self, request_json: str, on_text: Any) -> str:
             answer = json.loads(await super().ask(request_json, on_text))
-            return json.dumps({**answer, "tier": "claude-sonnet-5-5", "route": "key"})
+            return json.dumps({**answer, "tier": "quick"})
 
-    backend = make(KeyPage([{"say": "Hello.", "calls": []}]))
+    backend = make(QuickPage([{"say": "Hello.", "calls": []}]))
     await backend.start(system="s", tools=[])
     backend.add_user_text("hi")
     reply = await backend.generate()
-    assert reply.model == "claude-sonnet-5-5 (your API key, via the page)"
+    assert reply.model == "claude-via-page, quick tier"
 
 
 def test_the_instructions_describe_this_page() -> None:

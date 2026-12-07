@@ -15,17 +15,14 @@
 //   cookie is kept here (a browser does not store a cookie from a response
 //   made up in the page).  Every other request goes to the real fetch.
 // * It is the page's way to Claude: labmux_browser's model backend calls
-//   askClaude() with the conversation and gets Claude's reply back.  Two ways,
-//   one protocol (see "Claude: two ways, one protocol" below): inside a Claude
-//   viewer, the viewer's own Claude through claude.use("sample"), on the
-//   viewer's Claude account; on an ordinary website (the web build), the
-//   visitor's own Anthropic API key, with the official Claude API library
-//   (which only the web build ships, and the page loads only when first
-//   needed), straight to api.anthropic.com.
+//   askClaude() with the conversation and gets Claude's reply back (see
+//   "Claude" below): inside a Claude viewer, the viewer's own Claude through
+//   claude.use("sample"), on the viewer's Claude account.  Anywhere else, and
+//   in a view that does not offer Claude, the console runs without the chat.
 //
 // Nothing here sends anything anywhere except the chat's messages to Claude
-// (on the API-key way with the key, to api.anthropic.com only), and nothing
-// is fetched from anywhere but this page's own address.
+// (through the viewer), and nothing is fetched from anywhere but this page's
+// own address.
 //
 // Where Python comes from.  The viewer of a published page lets the page
 // fetch only its own files, and serves scripts, JSON, text and WebAssembly
@@ -56,10 +53,6 @@
   const TIER_KEY = "labmux-browser-demo.tier";
   const TIERS = ["quick", "default", "complex"];
   const CLAUDE_WAIT_MS = 12000;
-  const SDK_MODULE = ""; // build.py --target web names the Claude API library here
-  const MODEL_KEY = "labmux-browser-demo.model";
-  // The visitor's API key is written here only when they tick "Remember in this browser".
-  const API_KEY_KEY = "labmux-browser-demo.anthropic-api-key";
   const encoder = new TextEncoder();
   const realFetch = window.fetch.bind(window);
 
@@ -105,13 +98,6 @@
       storage.setItem(key, value);
     } catch {
       // full or refused: the page works without it
-    }
-  }
-  function drop(key) {
-    try {
-      storage.removeItem(key);
-    } catch {
-      // nothing kept, or nothing can be done
     }
   }
 
@@ -230,26 +216,22 @@
   const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = btoa(String.fromCharCode(...tokenBytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-  // -- Claude: two ways, one protocol ----------------------------------------------------------
+  // -- Claude ----------------------------------------------------------------------------------
   //
-  // labmux_browser's model backend calls askClaude(requestJson, onText).  The request is
-  // {id, turns, cache: {lead, tail}}: the whole conversation as turns that start and end on a user
-  // turn (the first one leads with labmux's instructions and tools), and where the constant
-  // instructions end in the first turn and the closing reminder starts in the last one (in UTF-16
-  // units).  onText gets the reply's text so far while it streams.  The answer is JSON text:
-  // {ok: true, value, tier, route} or {ok: false, code, message, ...}; labmux_browser turns every
-  // code into a message in the chat that says what happened and what to do.
+  // labmux_browser's model backend calls askClaude(requestJson, onText).  The request is {id, turns}:
+  // the whole conversation as turns that start and end on a user turn (the first one leads with
+  // labmux's instructions and tools).  onText gets the reply's text so far while it streams.  The
+  // answer is JSON text: {ok: true, value, tier} or {ok: false, code, message, ...};
+  // labmux_browser turns every code into a message in the chat that says what happened and what to do.
   //
   // The way is chosen once, at start:
   // * "account" - inside a Claude viewer (window.claude exists): the viewer's own Claude through
   //   claude.use("sample"), on the viewer's Claude account.  A page inside claude.ai may contact no
-  //   other address, so this is the only way there, whether or not the viewer offers Claude.
-  // * "key" - anywhere else, in the web build only (SDK_MODULE names the library): the visitor's own
-  //   Anthropic API key, with the official Claude API library, to api.anthropic.com.
-  // * "none" - neither (the artifact build opened outside a viewer): the console has no chat.
+  //   other address, so this is the only way there; whether the viewer offers Claude to the page is
+  //   known once use("sample") has answered.
+  // * "none" - outside a Claude viewer: the console has no chat.
 
   let route = "none";
-  let inViewer = false;
   let sample = null;
   const inFlight = new Map();
   let busyCalls = 0;
@@ -283,7 +265,7 @@
         signal,
         onText: ({ text }) => onText(text),
       });
-      return { ok: true, value, tier: chosen, route: "account" };
+      return { ok: true, value, tier: chosen };
     } catch (error) {
       const e = error && typeof error === "object" ? error : { message: String(error) };
       if (PERMANENT.includes(String(e.code))) refusedFor = String(e.code);
@@ -303,8 +285,7 @@
     busyCalls += 1;
     showClaudeStatus();
     try {
-      const ask = route === "key" ? askWithKey : askAccount;
-      return JSON.stringify(await ask(request, swallow(onText), controller.signal));
+      return JSON.stringify(await askAccount(request, swallow(onText), controller.signal));
     } finally {
       inFlight.delete(request.id);
       busyCalls -= 1;
@@ -331,535 +312,14 @@
     }
   }
 
-  // -- Claude with the visitor's own API key ---------------------------------------------------
-  //
-  // The key lives in this closure (apiKey) and, only if the visitor ticks "Remember in this
-  // browser", in localStorage under API_KEY_KEY.  It is never written into the page's text, an
-  // attribute, the address, a log line, an error message or anything Python sees (labmux_browser
-  // gets only the reply), and the library is given a fetch that sends nothing to any address but
-  // api.anthropic.com and follows no redirect.  Forgetting or replacing the key stops every call that is
-  // open, so the library's retries do not send the old key again.
-  //
-  // The request follows the Claude API documentation for this kind of call: the default model,
-  // Claude Opus 5.5 (Sonnet 5.5 and Haiku 5.5 cost less and can be chosen in the footer); adaptive
-  // thinking with effort "medium" (Opus 5.5's own default, set explicitly as the documentation
-  // asks, and its suggested starting point); max_tokens 64000, the documentation's value for a
-  // streamed request (thinking counts toward it); streamed; server-side fallbacks on a policy
-  // decline ("default", beta server-side-fallback-2026-07-01) for the two models that take them.
-  // No system prompt: the instructions are the leading user turn, exactly as on the account way.
-  // Two cache breakpoints: after the constant instructions (the same for every call of a chat), and
-  // after the conversation so far (before the closing reminder, which moves on every call), so that
-  // each call reads what the previous one wrote.
-
-  const API_HOST = "https://api.anthropic.com";
-  const MODELS = [
-    ["claude-opus-5-5", "Claude Opus 5.5 (default)"],
-    ["claude-sonnet-5-5", "Claude Sonnet 5.5 (costs less)"],
-    ["claude-haiku-5-5", "Claude Haiku 5.5 (costs least)"],
-  ];
-  const WITH_FALLBACKS = ["claude-opus-5-5", "claude-sonnet-5-5"];
-  const FALLBACK_BETA = "server-side-fallback-2026-07-01";
-  const MAX_TOKENS = 64000;
-  const EFFORT = "medium";
-  // An overloaded API that asks for a longer pause than this gets no retry: the person is told at once.
-  const LONGEST_RETRY_WAIT_MS = 10000;
-  // The reason a call is aborted when the key it carries is forgotten or replaced.
-  const KEY_CHANGED = "key_changed";
-
-  let apiKey = null;
-  let keyRemembered = false;
-  // "" | "rejected" (the API answered 401) | "unsendable" (a request header cannot carry it)
-  let keyProblem = "";
-  let policyBlocked = false;
-  let sdkFailed = "";
-  let sdkLoading = null;
-  let client = null;
-  // Set when the API refused a request with fallbacks (400) and took it without: not sent again in this tab.
-  let fallbacksOff = false;
-
-  // A copy of the page whose content security policy does not allow api.anthropic.com cannot use a key.  (The web
-  // build's own policy allows it: a violation of a policy that names the API is a redirect from it to elsewhere -
-  // reported under the API's address - which apiFetch refuses before any policy is asked, and is not this.)
-  document.addEventListener("securitypolicyviolation", (event) => {
-    const allowsApi = String(event.originalPolicy || "")
-      .split(/[\s;]+/)
-      .includes(API_HOST);
-    if (String(event.blockedURI || "").startsWith(API_HOST) && !allowsApi) {
-      policyBlocked = true;
-      showClaudeStatus();
-    }
-  });
-
-  function chosenModel() {
-    const chosen = load(MODEL_KEY);
-    return MODELS.some(([id]) => id === chosen) ? chosen : MODELS[0][0];
-  }
-
-  /** The text with the key taken out (an error message must never carry it). */
-  function clean(text) {
-    let out = String(text || "");
-    if (apiKey) out = out.split(apiKey).join("[the key]");
-    return out.slice(0, 600);
-  }
-
-  function failure(code, message, extra) {
-    return { ok: false, code, message: clean(message), ...(extra || {}) };
-  }
-
-  function loadSdk() {
-    if (!sdkLoading) {
-      sdkLoading = import(new URL(SDK_MODULE, document.baseURI).href).then(
-        (module) => {
-          if (typeof module.default !== "function") throw new Error("the module holds no Claude API client");
-          sdkFailed = "";
-          return module;
-        },
-        (error) => {
-          sdkLoading = null; // the next message tries again
-          sdkFailed = String(error && error.message ? error.message : error).slice(0, 200);
-          throw error;
-        },
-      );
-    }
-    return sdkLoading;
-  }
-
-  /** How long a response asks to wait before the next try, in ms (retry-after-ms or retry-after), or 0. */
-  function waitAsked(headers) {
-    const ms = parseFloat(headers.get("retry-after-ms") || "");
-    if (ms > 0) return ms;
-    const after = headers.get("retry-after");
-    if (!after) return 0;
-    const seconds = parseFloat(after);
-    const wait = Number.isNaN(seconds) ? Date.parse(after) - Date.now() : seconds * 1000;
-    return wait > 0 ? wait : 0;
-  }
-
-  /**
-   * The library's fetch: api.anthropic.com only, never through a redirect, and no retry by the library after
-   * a rate limit or when the API asks for a long wait.
-   */
-  async function apiFetch(input, init) {
-    const url = address(input);
-    if (!url.startsWith(API_HOST + "/")) throw new TypeError("this page sends the API key to " + API_HOST + " only");
-    // The Messages API does not redirect.  A redirect would send the whole conversation again to the address it
-    // names (and, in some browsers, the key), so none is followed: the request fails like a lost connection.
-    const response = await realFetch(input, { ...(init || {}), redirect: "error" });
-    // The page never asks again by itself after a rate limit (the person decides), and does not keep the chat
-    // waiting in silence when an overloaded API asks for a long pause: the library obeys x-should-retry.
-    // Other overloads, server errors and lost connections it retries as it does by default.
-    const stop =
-      response.status === 429 || (response.status >= 500 && waitAsked(response.headers) > LONGEST_RETRY_WAIT_MS);
-    if (!stop) return response;
-    const headers = new Headers(response.headers);
-    headers.set("x-should-retry", "false");
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-  }
-
-  function clientFor(sdk) {
-    if (!client) {
-      client = new sdk.default({
-        apiKey,
-        baseURL: API_HOST,
-        dangerouslyAllowBrowser: true,
-        fetch: apiFetch,
-        logLevel: "off",
-        openTelemetry: false,
-      });
-    }
-    return client;
-  }
-
-  /** The turns as the Messages API's messages, with the two cache breakpoints (see above). */
-  function apiMessages(request) {
-    const turns = request.turns;
-    const cache = request.cache || {};
-    const lead = Math.max(0, Math.floor(Number(cache.lead) || 0));
-    const tail = Math.max(0, Math.floor(Number(cache.tail) || 0));
-    const last = turns.length - 1;
-    return turns.map((turn, index) => {
-      const text = String(turn.content);
-      if (turn.role !== "user") return { role: turn.role, content: text };
-      const cuts = [];
-      if (index === 0 && lead > 0 && lead <= text.length) cuts.push(lead);
-      if (index === last && tail > 0 && text.length - tail > (cuts.length ? cuts[0] : 0)) cuts.push(text.length - tail);
-      if (!cuts.length) return { role: "user", content: text };
-      const blocks = [];
-      let from = 0;
-      for (const at of cuts) {
-        blocks.push({ type: "text", text: text.slice(from, at), cache_control: { type: "ephemeral" } });
-        from = at;
-      }
-      if (from < text.length) blocks.push({ type: "text", text: text.slice(from) });
-      return { role: "user", content: blocks };
-    });
-  }
-
-  /**
-   * The one JSON object in a reply: the whole text, or else exactly ONE reply-shaped object (one with "say" or
-   * "calls") among stray text - a code fence, a sentence, braces in prose.  None, or more than one, is a failure.
-   */
-  function oneObject(text) {
-    const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-    const isReply = (value) => isObject(value) && ("say" in value || "calls" in value);
-    try {
-      const whole = JSON.parse(text.trim());
-      if (isObject(whole)) return { ok: true, value: whole };
-    } catch {
-      // not JSON as a whole: look for the object inside
-    }
-    // Where the object that opens at `start` closes (strings skipped), or -1 if it never does.
-    const closing = (start) => {
-      let depth = 0;
-      let inString = false;
-      let escaped = false;
-      for (let i = start; i < text.length; i += 1) {
-        const c = text[i];
-        if (inString) {
-          if (escaped) escaped = false;
-          else if (c === "\\") escaped = true;
-          else if (c === '"') inString = false;
-        } else if (c === '"') {
-          inString = true;
-        } else if (c === "{") {
-          depth += 1;
-        } else if (c === "}") {
-          depth -= 1;
-          if (depth === 0) return i;
-        }
-      }
-      return -1;
-    };
-    const found = [];
-    // A reply object opens with `{` and then a key (or closes at once); a brace in prose usually does not.  A
-    // candidate that does not parse, or never closes, was prose: the search goes on from the next brace.
-    const opening = /\{\s*["}]/g;
-    let from = 0;
-    for (let tries = 0; tries < 1000; tries += 1) {
-      opening.lastIndex = from;
-      const match = opening.exec(text);
-      if (!match) break;
-      const at = match.index;
-      const end = closing(at);
-      let value;
-      try {
-        value = end < 0 ? undefined : JSON.parse(text.slice(at, end + 1));
-      } catch {
-        value = undefined;
-      }
-      if (isObject(value)) {
-        if (isReply(value)) found.push(value);
-        from = end + 1; // what is inside a whole object belongs to it
-      } else {
-        from = at + 1;
-      }
-    }
-    return found.length === 1 ? { ok: true, value: found[0] } : { ok: false, count: found.length };
-  }
-
-  /** One streamed call; resolves with the final message. */
-  async function streamReply(sdk, model, messages, fallbacks, onText, signal) {
-    const api = clientFor(sdk);
-    const params = {
-      model,
-      max_tokens: MAX_TOKENS,
-      thinking: { type: "adaptive" },
-      output_config: { effort: EFFORT },
-      messages,
-    };
-    const stream = fallbacks
-      ? api.beta.messages.stream({ ...params, betas: [FALLBACK_BETA], fallbacks: "default" }, { signal })
-      : api.messages.stream(params, { signal });
-    let soFar = "";
-    stream.on("streamEvent", (event) => {
-      // Another model takes over after a policy decline: its text is the reply from here on.
-      if (event.type === "content_block_start" && event.content_block && event.content_block.type === "fallback") soFar = "";
-    });
-    stream.on("text", (delta) => {
-      soFar += delta;
-      onText(soFar);
-    });
-    return await stream.finalMessage();
-  }
-
-  function reading(message, model) {
-    if (message.stop_reason === "refusal") return failure("refused", "Claude declined (stop_reason refusal)");
-    const blocks = Array.isArray(message.content) ? message.content : [];
-    const textOf = (list) => list.filter((block) => block.type === "text").map((block) => block.text).join("");
-    // After a policy decline another model may continue (server-side fallback): a "fallback" block marks
-    // each switch, and its "to" names the model that wrote what follows.
-    const switched = blocks.map((block) => block.type).lastIndexOf("fallback");
-    const served = switched >= 0 && blocks[switched].to && blocks[switched].to.model ? blocks[switched].to.model : message.model;
-    const candidates = [textOf(blocks.slice(switched + 1))];
-    if (switched >= 0) candidates.push(textOf(blocks));
-    for (const text of candidates) {
-      const found = oneObject(text);
-      if (found.ok) return { ok: true, value: found.value, tier: String(served || model), route: "key" };
-    }
-    // Cut off before the object was complete (or before any text, the budget spent on thinking): not the same
-    // as a malformed reply - sending the same again would be cut off again.
-    if (message.stop_reason === "max_tokens") {
-      return failure("truncated", "the reply was cut off at the token limit", { max_tokens: MAX_TOKENS });
-    }
-    if (!candidates[0].trim()) return failure("empty_completion", "the reply held no text (stop_reason " + message.stop_reason + ")");
-    return failure("invalid_json", "the reply was not one JSON object (stop_reason " + message.stop_reason + ")");
-  }
-
-  async function failureFor(sdk, error, model, signal) {
-    const said = error && error.message ? error.message : String(error);
-    if (error instanceof sdk.APIUserAbortError || (signal && signal.aborted)) {
-      if (signal && signal.reason === KEY_CHANGED) {
-        return failure("cancelled", "the API key was forgotten or replaced", { reason: KEY_CHANGED });
-      }
-      return failure("cancelled", "stopped");
-    }
-    if (error instanceof sdk.APIConnectionError) {
-      // A request the page's policy blocks fails like a lost connection; the browser reports the block separately.
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      return failure(policyBlocked ? "blocked_by_policy" : "unreachable", said);
-    }
-    const status = typeof error.status === "number" ? error.status : undefined;
-    const extra = { status, model };
-    if (error instanceof sdk.AuthenticationError) {
-      keyProblem = "rejected";
-      // A rejected key is not kept for the next visit (it stays in this tab until it is replaced or forgotten).
-      const wasRemembered = keyRemembered;
-      if (keyRemembered) {
-        drop(API_KEY_KEY);
-        keyRemembered = false;
-      }
-      openKeyDialog(
-        "The API did not accept the key you gave (401)" +
-          (wasRemembered ? "; it is no longer remembered in this browser" : "") +
-          ". Enter another key.",
-      );
-      return failure("key_rejected", said, extra);
-    }
-    if (error instanceof sdk.PermissionDeniedError || error instanceof sdk.NotFoundError) {
-      return failure("key_not_allowed", said, extra);
-    }
-    if (error instanceof sdk.PaymentRequiredError) return failure("billing", said, extra);
-    if (error instanceof sdk.RateLimitError) {
-      const spend = error.errorCode === "enforced_spend_limit_reached";
-      return failure("rate_limited", said, { ...extra, reason: spend ? "spend_limit" : undefined });
-    }
-    if (error instanceof sdk.ContentTooLargeError) return failure("prompt_too_large", said, extra);
-    if (error instanceof sdk.BadRequestError) return failure("invalid_request", said, extra);
-    if (error instanceof sdk.APIError) {
-      // A failure inside the stream has no status; the documentation says to go by its type.
-      const type = error.type || "";
-      if (type === "rate_limit_error") return failure("rate_limited", said, extra);
-      if ((status !== undefined && status >= 500) || type === "overloaded_error" || type === "api_error") {
-        return failure("overloaded", said, extra);
-      }
-    }
-    return failure("upstream_error", said, extra);
-  }
-
-  async function askWithKey(request, onText, signal) {
-    if (policyBlocked) return failure("blocked_by_policy", "the page's content security policy blocks " + API_HOST);
-    if (!apiKey) {
-      openKeyDialog("The chat needs an API key before it can ask Claude.");
-      return failure("no_key", "no API key has been given");
-    }
-    if (!sendable(apiKey)) {
-      // Only a key kept from before can get here: the dialog refuses such a key when it is given.
-      keyProblem = "unsendable";
-      openKeyDialog(UNSENDABLE);
-      return failure("key_unsendable", "the key cannot be put in a request header");
-    }
-    let sdk;
-    try {
-      sdk = await loadSdk();
-    } catch (error) {
-      showClaudeStatus();
-      return failure("sdk_unavailable", error && error.message ? error.message : String(error));
-    }
-    const model = chosenModel();
-    const messages = apiMessages(request);
-    let fallbacks = !fallbacksOff && WITH_FALLBACKS.includes(model);
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        const message = await streamReply(sdk, model, messages, fallbacks, onText, signal);
-        if (attempt > 0) fallbacksOff = true;
-        keyProblem = "";
-        return reading(message, model);
-      } catch (error) {
-        // An API that refuses the fallback option (400, before any output) gets the request once without it.
-        if (fallbacks && attempt === 0 && error instanceof sdk.BadRequestError && !signal.aborted) {
-          fallbacks = false;
-          continue;
-        }
-        return await failureFor(sdk, error, model, signal);
-      }
-    }
-  }
-
-  // -- the key dialog and the footer ------------------------------------------------------------
-
-  const UNSENDABLE =
-    "The key holds characters that a request cannot carry (for example curly quotes copied with it). Paste the key again.";
-
-  /** Whether this browser can put the key in a request header at all (this checks what can be sent, not the key's form). */
-  function sendable(key) {
-    try {
-      new Headers().append("authorization", "Bearer " + key);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Stops every call to Claude that is open: it carries a key that is no longer the one to use. */
-  function abortForKeyChange() {
-    for (const controller of inFlight.values()) controller.abort(KEY_CHANGED);
-  }
-
-  function restoreKey() {
-    const kept = load(API_KEY_KEY);
-    if (kept && kept.trim()) {
-      apiKey = kept.trim();
-      keyRemembered = true;
-    }
-  }
-
-  function keyNote(note) {
-    const state = $("page-key-state");
-    if (!state) return;
-    state.textContent =
-      note ||
-      (!apiKey
-        ? "No key is set."
-        : keyRemembered
-          ? "A key is set and remembered in this browser."
-          : "A key is set for this tab only; it is gone when you reload.");
-    const forget = $("page-key-forget");
-    if (forget) forget.disabled = !apiKey && !load(API_KEY_KEY);
-  }
-
-  function keyError(message) {
-    const box = $("page-key-error");
-    if (!box) return;
-    box.textContent = message;
-    box.hidden = !message;
-  }
-
-  function openKeyDialog(note) {
-    const dialog = $("page-key-dialog");
-    if (route !== "key" || !dialog) return;
-    $("page-key-input").value = "";
-    $("page-key-remember").checked = keyRemembered;
-    keyError("");
-    keyNote(note);
-    if (!dialog.open) {
-      try {
-        dialog.showModal();
-      } catch {
-        dialog.setAttribute("open", "");
-      }
-    }
-    $("page-key-input").focus();
-  }
-
-  function closeKeyDialog() {
-    const dialog = $("page-key-dialog");
-    if (!dialog) return;
-    $("page-key-input").value = "";
-    if (dialog.open) dialog.close();
-  }
-
-  function useKey() {
-    const input = $("page-key-input");
-    const value = input.value.trim();
-    input.value = "";
-    if (!value) {
-      keyError("The field is empty: paste a key first.");
-      input.focus();
-      return;
-    }
-    if (!sendable(value)) {
-      keyError(UNSENDABLE);
-      input.focus();
-      return;
-    }
-    if (value !== apiKey) abortForKeyChange();
-    apiKey = value;
-    client = null;
-    keyProblem = "";
-    keyRemembered = $("page-key-remember").checked;
-    if (keyRemembered) keep(API_KEY_KEY, value);
-    else drop(API_KEY_KEY);
-    closeKeyDialog();
-    showClaudeStatus();
-  }
-
-  function forgetKey() {
-    // The library would otherwise go on retrying an open call with the forgotten key.
-    abortForKeyChange();
-    apiKey = null;
-    client = null;
-    keyRemembered = false;
-    keyProblem = "";
-    drop(API_KEY_KEY);
-    $("page-key-input").value = "";
-    $("page-key-remember").checked = false;
-    keyError("");
-    keyNote("The key is forgotten: it is gone from this tab and from this browser's storage.");
-    showClaudeStatus();
-  }
-
-  function setUpKeyControls() {
-    const models = $("page-model");
-    if (models) {
-      for (const [id, label] of MODELS) models.append(new Option(label, id));
-      models.value = chosenModel();
-      models.addEventListener("change", () => {
-        keep(MODEL_KEY, models.value);
-        showClaudeStatus();
-      });
-    }
-    const button = $("page-key-button");
-    if (button) button.addEventListener("click", () => openKeyDialog(""));
-    const dialog = $("page-key-dialog");
-    if (!dialog) return;
-    // A remembered key is readable by every page of this address (on GitHub Pages: every site of the account).
-    const origin = $("page-key-origin");
-    if (origin && location.origin && location.origin !== "null") origin.textContent = location.origin;
-    $("page-key-use").addEventListener("click", useKey);
-    $("page-key-forget").addEventListener("click", forgetKey);
-    $("page-key-close").addEventListener("click", closeKeyDialog);
-    $("page-key-input").addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" || event.isComposing) return;
-      event.preventDefault();
-      useKey();
-    });
-    // A closed dialog keeps nothing typed into it.
-    dialog.addEventListener("close", () => {
-      $("page-key-input").value = "";
-    });
-  }
+  // -- the footer -------------------------------------------------------------------------------
 
   function showClaudeStatus() {
     const status = $("page-claude-status");
     if (!status) return;
     const busy = busyCalls > 0;
     let text;
-    if (route === "key") {
-      const model = chosenModel();
-      text = busy
-        ? "Asking Claude with your API key (" + model + "; an answer takes 5-60 s)..."
-        : policyBlocked
-          ? "Claude: this copy of the page may not contact api.anthropic.com, so an API key cannot be used here."
-          : sdkFailed
-            ? "Claude: the page could not load its Claude API library; reload the page to try again."
-            : !apiKey
-              ? "Claude: enter an Anthropic API key to chat"
-              : keyProblem === "rejected"
-                ? "Claude: the API did not accept your key; enter another"
-                : keyProblem === "unsendable"
-                  ? "Claude: the key holds characters a request cannot carry; enter it again"
-                  : "Claude: with your API key (model " + model + ")";
-    } else if (route === "account") {
+    if (route === "account") {
       text = busy
         ? "Asking Claude on your Claude account (" + tier() + " tier; an answer takes 5-60 s)..."
         : refusedFor
@@ -874,15 +334,6 @@
     status.textContent = text;
     const tierLabel = $("page-tier") && $("page-tier").closest("label");
     if (tierLabel) tierLabel.hidden = !(route === "account" && sample && !refusedFor);
-    const modelLabel = $("page-model") && $("page-model").closest("label");
-    if (modelLabel) modelLabel.hidden = !(route === "key" && !policyBlocked);
-    const button = $("page-key-button");
-    if (button) {
-      button.hidden = !(route === "key" && !policyBlocked);
-      button.textContent = apiKey ? "Change or forget the key" : "Enter API key";
-    }
-    const note = $("page-claude-note");
-    if (note) note.hidden = !inViewer;
   }
 
   // -- start ----------------------------------------------------------------------------------
@@ -1113,10 +564,8 @@
   let cookie = null;
 
   async function boot() {
-    inViewer = Boolean(window.claude);
-    route = inViewer ? "account" : SDK_MODULE ? "key" : "none";
-    const claude = inViewer ? findClaude() : Promise.resolve(null);
-    if (route === "key") restoreKey();
+    route = window.claude ? "account" : "none";
+    const claude = route === "account" ? findClaude() : Promise.resolve(null);
     await whenDom();
     shimForms();
     begin("download");
@@ -1152,14 +601,13 @@
     timings.labmux = performance.now() - started;
     begin("claude");
     sample = await claude;
-    setUpKeyControls();
     showClaudeStatus();
     begin("lab");
     const browser = py.pyimport("labmux_browser");
-    const options = { saved_json: load(SAVED_KEY) || "{}", route };
-    // The console gets a chat whenever a way to Claude can work - on the key way also before a key is
-    // given: a message sent then is answered with what to do, and the key dialog opens.
-    if (sample || route === "key") {
+    const options = { saved_json: load(SAVED_KEY) || "{}" };
+    // The console gets a chat only when the viewer offers Claude to the page; without one it shows its
+    // own "chat is not available" box with the page's reason and the steps to a copy of one's own.
+    if (sample) {
       const channel = browser.page_channel(askClaude, abortClaude);
       options.ask = channel.get(0);
       options.abort = channel.get(1);
@@ -1355,9 +803,9 @@
     ),
     /** How long each stage took (ms since this script started), for the tests and the curious. */
     timings: () => ({ ...timings }),
-    /** Whether the chat can ask Claude in this view (on the key way: once a key is given). */
-    claudeAvailable: () => (route === "key" ? !policyBlocked : Boolean(sample)),
-    /** The way to Claude in this view: "account" (inside a Claude viewer), "key" (the web build) or "none". */
+    /** Whether the chat can ask Claude in this view. */
+    claudeAvailable: () => Boolean(sample),
+    /** The way to Claude in this view: "account" (inside a Claude viewer) or "none". */
     claudeRoute: () => route,
     /** What runs here: Pyodide's and Python's versions and the packages Pyodide installed. */
     runtime: () => ({ ...runtime }),

@@ -10,6 +10,7 @@ file system.  The steps and words follow ``examples/demo/rehearse.py``.
 
 from __future__ import annotations
 
+import itertools
 import json
 from typing import Any
 
@@ -58,7 +59,7 @@ def approve(page: Page, title: str) -> None:
 
 
 def play_the_demonstration(page: Page) -> None:
-    """The scripted demonstration scenario, first message to second report (both ways to Claude play it)."""
+    """The scripted demonstration scenario, first message to second report."""
     chat = page.locator("#chat-body")
 
     # 1. The manual workflow; inventory, plan, dry run, question.
@@ -115,8 +116,6 @@ def test_the_whole_demonstration(open_page: Any) -> None:
     page = run.page
     expect(page.locator("#page-claude-status")).to_have_text("Claude: on your Claude account")
     expect(page.locator("#page-tier")).to_be_visible()
-    expect(page.locator("#page-claude-note")).to_be_visible()
-    expect(page.locator("#page-key-button")).to_have_count(0)  # no API-key way in the artifact build
 
     play_the_demonstration(page)
 
@@ -145,6 +144,19 @@ def test_the_whole_demonstration(open_page: Any) -> None:
     ):
         assert f"- {tool}:" in first
     assert "Offer to save" in first
+    # Two conversations (the second after New chat and Modify); each call of one starts with what the call
+    # before it sent but for the closing reminder, which moves to the new end.
+    reminder = '\n\n(Reply with one JSON object: {"say": "...", "calls": [...]}.)'
+    sent = [[turn["content"] for turn in call["input"]] for call in calls]
+    assert [len(texts) for texts in sent].count(1) == 2
+    for before, after in itertools.pairwise(sent):
+        assert after[-1].endswith(reminder)
+        if len(after) == 1:
+            continue  # a new conversation
+        assert after[: len(before) - 1] == before[:-1]
+        assert after[len(before) - 1].startswith(before[-1][: -len(reminder)])
+    # The chat names the model as the replies give it: through the page, with the tier asked for.
+    expect(page.locator("#chat")).to_contain_text("claude-via-page, default tier")
     assert run.errors == []
 
     # The audit log: the model asked, the person approved, twice.

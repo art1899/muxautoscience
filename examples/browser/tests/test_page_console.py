@@ -121,6 +121,10 @@ def test_the_api_answers_through_the_page_and_its_gate_holds(open_page: Any) -> 
     assert result["stop"] == [200, "stopped"]
     assert result["jobs"] is True
     assert result["other"] == "blocked"  # only /api/... is answered in the page; the rest is real fetch
+    # That refusal was this test's own request, not the page's: the fixture fails a test on any other.
+    refused = [line for line in run.blocked if "https://example.invalid/api/lab" in line]
+    assert refused
+    run.console[:] = [line for line in run.console if line not in refused]
 
 
 def test_signing_out_and_in_again_needs_no_code(open_page: Any) -> None:

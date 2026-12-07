@@ -33,6 +33,7 @@ from anyio.streams.buffered import BufferedByteReceiveStream
 import labmux
 import labmux.chat as chat_module
 from labmux import cli
+from labmux._local_http import local_opener
 from labmux.config import build_lab
 from labmux.errors import ConfigurationError
 from labmux.registry import registry
@@ -112,15 +113,14 @@ async def arun(*argv: str, stop: asyncio.Event | None = None) -> tuple[int, str,
 
 
 def _http(method: str, url: str, *, token: str | None = None, body: object = None) -> tuple[int, Any]:
-    """One request to a local server, never through a proxy."""
+    """One request to a local server, never through a proxy, in one piece (see labmux._local_http)."""
     headers = {"Content-Type": "application/json"} if body is not None else {}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=30) as response:
+        with local_opener().open(request, timeout=30) as response:
             raw = response.read()
             return response.status, json.loads(raw) if raw else None
     except urllib.error.HTTPError as exc:
@@ -691,8 +691,7 @@ def _mcp_post(url: str, token: str, body: object) -> tuple[int, str]:
             "Authorization": f"Bearer {token}",
         },
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=30) as response:
+    with local_opener().open(request, timeout=30) as response:
         return response.status, response.read(4096).decode(errors="replace")
 
 

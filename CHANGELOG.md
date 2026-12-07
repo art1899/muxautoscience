@@ -43,10 +43,10 @@ This state was published early, for a demonstration. Left out, and to be done be
   (`labmux.agent.anthropic`) was exercised against a fake transport only and has not been run
   against the API. The recorded walkthrough has Claude's answers, but they reached the console
   through a bridge made for the recording, not through this backend.
-- **The browser demonstration with a real Claude.** Its API-key way has not been called with a key,
-  and no conversation answered by Claude through either of its two ways is recorded; its GitHub Pages
-  copy waits for Pages to be switched on, and the copy published on claude.ai is put up by hand and
-  can lag behind the repository
+- **The browser demonstration with a real Claude.** No conversation answered by Claude through the
+  page's chat on claude.ai is recorded, and the authors have not checked the chat in a visitor's own
+  copy (claude.ai's "duplicate"); the copy published on claude.ai is put up by hand and can lag
+  behind the repository
   ([docs/browser-demo.md](docs/browser-demo.md#what-has-been-tried-and-what-has-not)).
 - **Windows and macOS on a lab computer.** The suite passes on GitHub's Windows and macOS runners;
   neither ran against real serial or VISA hardware, and nobody has run a bench from either
@@ -279,21 +279,18 @@ This state was published early, for a demonstration. Left out, and to be done be
   demo bench run in the browser under Pyodide 0.29.0, shipped with the page; there is no server.
   The chat asks Claude through labmux's own agent loop, so every call still goes through labmux's
   checks, approvals and limits, with a model backend of the page's own (Claude answers with one
-  JSON object of words and tool calls; no native tool use). Two builds: a claude.ai artifact, in
-  which the chat runs on the viewer's own Claude account (published by hand at
-  <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2>), and a website, in which the visitor enters
-  their own Anthropic API key, kept in the browser and sent only to api.anthropic.com through the
-  official TypeScript SDK. `.github/workflows/pages.yml` builds the website and deploys it to
-  GitHub Pages once Pages is switched on for the repository (it is not yet; until then the
-  workflow says so and deploys nothing). The CI job `browser-demo` downloads the runtime, bundles
-  the SDK, builds both and runs the page's tests in Chromium, with stand-ins for Claude. Tried: a
-  fresh Claude carried the whole scenario through the page's protocol with all 18 replies in the
-  right form (the wording of the page's instructions was changed afterwards and not run again);
-  the API answered a cross-site preflight for the SDK's headers with `access-control-allow-origin:
-  *`; the artifact started and signed in inside a local emulator of the claude.ai artifact viewer
-  (not on claude.ai itself), with a stand-in answering the chat. Not tried: the real API with a
-  key, by anyone; the page's chat answered by Claude through either of its two ways (none is
-  recorded); the two workflows on GitHub.
+  JSON object of words and tool calls; no native tool use). It is published by hand as a claude.ai
+  artifact (<https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2>). A visitor who is not the page's
+  owner gets it without Claude; in a copy of their own (claude.ai's "duplicate") the chat asks
+  Claude on the visitor's own Claude account, and the page tells visitors how to make one. Without
+  Claude the console runs without the chat. The CI job `browser-demo` downloads the runtime, builds
+  the page and runs its tests in Chromium, with stand-ins for Claude. Tried: a fresh Claude carried
+  the whole scenario through the page's protocol with all 18 replies in the right form (the wording
+  of the page's instructions was changed afterwards and not run again); in an emulation of the
+  claude.ai artifact viewer (not on claude.ai itself) the page started and asked no other address
+  for anything, and the viewer offered Claude to the page for its owner and not for a visitor who
+  may only view; a stand-in answered the chat there. Not tried: the duplicate itself; the page's
+  chat answered by a real Claude inside the real claude.ai viewer (none is recorded).
 
 - [SAFETY.md](SAFETY.md), the pages under [docs/](docs/index.md), and the
   [examples](examples/README.md): the demo bench, every simulated instrument, a mixed real and
