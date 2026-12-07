@@ -88,6 +88,14 @@ include = [
   "README.md", "LICENSE", "NOTICE", "SAFETY.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
   "CODE_OF_CONDUCT.md", "CITATION.cff",
 ]
+# hatch reads only the top-level .gitignore. What the browser demonstration's own .gitignore files keep out of
+# git - built sites, Pyodide's downloaded files, what npm installs - is left out here as well
+# (examples/browser/tests/test_build.py checks that this list follows them).
+exclude = [
+  "examples/browser/site*/", "examples/browser/runtime/", "examples/browser/sdk-research/",
+  "examples/browser/.cdn-cache/", "examples/browser/reading/", "examples/browser/scratch/",
+  "examples/browser/shots/", "examples/browser/review-*/", "examples/browser/sdk/node_modules/",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -122,6 +130,8 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["B011", "N802", "N806", "PT018", "PT011", "PT012", "RUF043", "ASYNC110", "ASYNC240", "D101", "D103"]
 "examples/**" = ["D101", "D103"]
+# The browser demonstration's tests (run on their own: see examples/browser/README.md) follow the tests' rules.
+"examples/browser/tests/**" = ["B011", "N802", "N806", "PT018", "PT011", "PT012", "RUF043", "ASYNC110", "ASYNC240", "D101", "D103"]
 "scripts/**" = ["D101", "D103"]
 
 [tool.mypy]

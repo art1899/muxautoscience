@@ -1043,9 +1043,13 @@ class HttpTransport(BaseHttpTransport):
       because it is not certain which data answers what: the request fails with a
       :class:`~labmux.errors.CommunicationError`, the connection is given up, and the next request
       starts on a new one, so the surplus can never be taken for its answer.  Blank lines after a
-      response, which some servers add, cost only the connection.  What no HTTP client can catch
-      is a reply that arrives unasked while the *next* request is already under way; use
-      ``keep_alive: false`` with an instrument that does this.
+      response, which some servers add, cost only the connection.  A reply that arrives unasked
+      between two requests is seen before the next one is sent, and that request goes out on a
+      new connection.  Seeing it needs the event loop to leave unread data in the socket, which
+      the loop Python uses on Windows (the proactor loop) does not: there a connection is never
+      reused, each request opens its own.  What no HTTP client can catch is a reply that arrives
+      unasked while the *next* request is already under way; use ``keep_alive: false`` with an
+      instrument that does this.
     * **Lost connections.**  A connection that cannot be made, or that fails during an exchange,
       marks the transport as lost: that request and every later one fail with
       :class:`~labmux.errors.CommunicationError` until the device is reconnected.  Time-outs do not.
@@ -1178,6 +1182,8 @@ class HttpTransport(BaseHttpTransport):
         self._pool: Any = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._uninspectable = False
+        #: Whether a kept connection can be checked for data that arrived after its response.
+        self._idle_visible = True
 
     def __repr__(self) -> str:
         return f"HttpTransport(base_url={self.base_url!r})"
@@ -1226,6 +1232,7 @@ class HttpTransport(BaseHttpTransport):
                 hint="Check the transport settings.",
             ) from exc
         self._client, self._pool, self._loop = client, pool, asyncio.get_running_loop()
+        self._idle_visible = _idle_data_visible(self._loop)
 
     def _tls_context(self) -> ssl.SSLContext | bool:
         if not isinstance(self.verify_tls, str):
@@ -1398,8 +1405,9 @@ class HttpTransport(BaseHttpTransport):
         # Nothing between the last read above and this check lets other code run, so a timeout or a
         # cancellation cannot come between a response and the check of its connection.
         surplus = _surplus(pool)
-        if surplus is None or surplus:
+        if surplus is None or surplus or not self._idle_visible:
             # httpx2 would read these bytes as the start of the next response: never reuse this connection.
+            # Nor one on which bytes that arrive from now on could not be seen before the next request.
             await pool.aclose()
         if surplus is None:
             if not self._uninspectable:
@@ -1481,6 +1489,19 @@ class HttpTransport(BaseHttpTransport):
             "keep_alive": self.keep_alive,
             "max_response_bytes": self.max_response_bytes,
         }
+
+
+def _idle_data_visible(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether httpx2 can see data that arrives on a kept connection between two requests.
+
+    Before it reuses a connection, httpx2 asks the operating system whether the socket holds
+    unread data (a reply nobody asked for, or the server closing it).  The proactor event loop,
+    Python's default on Windows, keeps a read posted on every connection even while nobody reads:
+    such data is taken out of the socket at once and waits inside the loop, where that question
+    cannot see it, so httpx2 would send the next request and read that data as its answer.
+    """
+    proactor = getattr(asyncio, "ProactorEventLoop", None)  # only on Windows
+    return proactor is None or not isinstance(loop, proactor)
 
 
 def _surplus(pool: Any) -> bytes | None:

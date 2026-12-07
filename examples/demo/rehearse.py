@@ -85,13 +85,35 @@ class Stage:
         self.started = time.monotonic()
         self.times: list[tuple[str, float]] = []
 
-    async def shot(self, name: str, part: Any = None) -> None:
-        """Screenshot ``part`` (a locator) or, without one, the window as it is."""
+    async def shot(self, name: str, part: Any = None, top: Any = None, whole: bool = False) -> None:
+        """Screenshot ``part`` (a locator) or, without one, the window as it is.
+
+        ``top``: a locator inside the conversation to scroll to the top of it first (the
+        conversation scrolls inside its column, and an approval card can be taller than it).
+        ``whole``: ``part`` sits in the conversation and may be taller than it (an approval card of
+        11 steps is); the window is made tall enough to show all of it for the picture, then given
+        its size back.
+        """
         self.number += 1
         elapsed = time.monotonic() - self.started
         self.times.append((name, elapsed))
         path = self.out / f"{self.number:02d}-{name}.png"
-        if part is not None:
+        if top is not None:
+            await top.evaluate("el => el.scrollIntoView({block: 'start'})")
+        if part is not None and whole:
+            size = self.page.viewport_size
+            box = await part.bounding_box()
+            if box is not None and box["height"] + 400 > size["height"]:
+                # 400 pixels: the header above the conversation and the message box below it.
+                await self.page.set_viewport_size(
+                    {"width": size["width"], "height": int(box["height"]) + 400}
+                )
+            await part.evaluate("el => el.scrollIntoView({block: 'start'})")
+            # A card that has moved shows its Approve at rest for 0.7 s; the picture is taken after.
+            await self.page.wait_for_timeout(1000)
+            await part.screenshot(path=str(path))
+            await self.page.set_viewport_size(size)
+        elif part is not None:
             await part.scroll_into_view_if_needed()
             await part.screenshot(path=str(path))
         else:
@@ -129,9 +151,18 @@ async def _press_approve(page: Any, title: str) -> None:
 
     card = page.locator("article.card", has_text=title)
     approve = card.get_by_role("button", name="Approve")
-    # Scrolling the card into view for its screenshot moved it: Approve rests for a moment again.
-    await expect(approve).to_have_attribute("aria-disabled", "false", timeout=15_000)
-    await approve.click()
+    # Bring Approve into view before pressing it: a press that scrolls the card moves it, and a card
+    # that has just moved takes a press only once it has come to rest (the page refuses it with
+    # "just appeared or moved").  Scrolling for the screenshot moved it too.
+    await approve.scroll_into_view_if_needed()
+    for _ in range(5):
+        await expect(approve).to_have_attribute("aria-disabled", "false", timeout=15_000)
+        await approve.click()
+        try:
+            await expect(card).to_contain_text(f"Approved by {OPERATOR}", timeout=3_000)
+            return
+        except AssertionError:
+            continue  # refused because it had just moved: it rests, then the same press counts
     await expect(card).to_contain_text(f"Approved by {OPERATOR}", timeout=10_000)
 
 
@@ -168,7 +199,9 @@ async def rehearse(work: Path, out: Path, *, headed: bool, delay_s: float) -> No
         try:
             async with async_playwright() as playwright:
                 browser = await playwright.chromium.launch(headless=not headed)
-                context = await browser.new_context(viewport={"width": 1440, "height": 1300})
+                context = await browser.new_context(
+                    viewport={"width": 1440, "height": 1300}, color_scheme="light"
+                )
                 page = await context.new_page()
                 page.set_default_timeout(20_000)
                 stage = Stage(page, out)
@@ -189,7 +222,9 @@ async def rehearse(work: Path, out: Path, *, headed: bool, delay_s: float) -> No
                 # 3. Yes; the approval card.
                 await _send(page, YES)
                 await _approve(page, PROTOCOL_NAME)
-                await stage.shot("approval-card", page.locator("article.card", has_text=PROTOCOL_NAME))
+                await stage.shot(
+                    "approval-card", page.locator("article.card", has_text=PROTOCOL_NAME), whole=True
+                )
                 await _press_approve(page, PROTOCOL_NAME)
 
                 # 4. The run and the report.
@@ -220,7 +255,9 @@ async def rehearse(work: Path, out: Path, *, headed: bool, delay_s: float) -> No
                 # 7. Yes, approve, report.
                 await _send(page, YES)
                 await _approve(page, SECOND_NAME)
-                await stage.shot("approval-card-changed", page.locator("article.card", has_text=SECOND_NAME))
+                await stage.shot(
+                    "approval-card-changed", page.locator("article.card", has_text=SECOND_NAME), whole=True
+                )
                 await _press_approve(page, SECOND_NAME)
                 await expect(chat).to_contain_text("6. Report.", timeout=60_000)
                 await expect(chat).to_contain_text("A12")

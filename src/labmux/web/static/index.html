@@ -16,26 +16,34 @@
 <!--
   The page is built by app.js from what the console's API says.  Everything that
   comes from the lab, a model, a device or a configuration file is inserted as
-  text, never as markup.  This file holds only the fixed frame.
+  text, never as markup.  This file holds only the fixed frame: a header with
+  the emergency stop, and under it the sidebar, the conversation and the Lab
+  panel.
 -->
 
 <header id="top" class="top" role="banner">
   <div class="top-row">
-    <div class="identity">
+    <button id="toggle-sidebar" class="icon-btn" type="button" aria-controls="sidebar" aria-expanded="true"
+            aria-label="Hide the sidebar" hidden></button>
+    <div class="top-left">
       <h1 class="lab-name"><span class="product">labmux</span> <span id="lab-name">operator console</span></h1>
       <p id="mode-banner" class="mode-banner mode-unknown">Connecting&hellip;</p>
-    </div>
-    <div class="top-status">
       <p id="connection" class="connection conn-connecting" aria-live="polite">connecting&hellip;</p>
       <button id="approvals-count" class="approvals-count" type="button" hidden>0 waiting</button>
+    </div>
+    <div class="top-break"></div>
+    <div class="top-right">
+      <button id="toggle-lab" class="btn-ghost lab-toggle" type="button" aria-controls="lab" aria-expanded="true"
+              hidden>Lab</button>
       <div id="who" class="who" hidden>
         <span class="who-label">Operator</span> <strong id="operator-name"></strong>
-        <button id="sign-out" class="btn btn-quiet" type="button">Sign out</button>
+        <button id="sign-out" class="btn-ghost" type="button">Sign out</button>
       </div>
     </div>
     <div class="estop-box">
       <button id="estop" class="estop" type="button" aria-keyshortcuts="Control+Shift+S Meta+Shift+S"
-              aria-describedby="estop-truth">
+              aria-describedby="estop-truth"
+              title="Software stop. It does not replace the hardware emergency stop. Shortcut: Ctrl+Shift+S.">
         <span class="estop-icon" aria-hidden="true"></span>
         <span class="estop-text">EMERGENCY STOP</span>
       </button>
@@ -49,70 +57,111 @@
 
 <div id="notices" class="notices" aria-label="Lab notices"></div>
 
-<main id="main" class="main" hidden>
-  <div class="col col-main">
-    <section id="approvals" class="panel approvals" aria-labelledby="approvals-heading" tabindex="-1">
-      <h2 id="approvals-heading">Waiting for your decision</h2>
-      <p id="approvals-empty" class="empty">Nothing is waiting for your decision.</p>
-      <p id="approvals-problem" class="card-error" role="alert"></p>
-      <div id="approval-cards" class="approval-cards"></div>
-    </section>
+<div id="main" class="shell" hidden>
+  <div id="scrim" class="scrim" hidden></div>
 
-    <section id="chat" class="panel chat" aria-labelledby="chat-heading">
-      <h2 id="chat-heading">Chat</h2>
+  <aside id="sidebar" class="sidebar" aria-label="Conversations and saved automations">
+    <div class="side-top">
+      <button id="new-chat" class="new-chat" type="button" hidden>New chat</button>
+    </div>
+    <div class="side-scroll">
+      <section id="chats" class="side-section" aria-labelledby="chats-heading" hidden>
+        <h2 id="chats-heading" class="side-heading">Conversations</h2>
+        <ul id="chat-list" class="chat-list" aria-label="Conversations"></ul>
+      </section>
+      <section id="automations" class="side-section automations" aria-labelledby="automations-heading" hidden>
+        <h2 id="automations-heading" class="side-heading">Saved automations</h2>
+        <p id="automations-status" class="automations-status" role="status"></p>
+        <div id="automation-list" class="automation-list"><p class="empty">Loading saved automations&hellip;</p></div>
+        <details class="side-help">
+          <summary>How a saved automation runs</summary>
+          <p class="help">A saved automation is a list of protocol steps kept in a file next to the lab's
+            configuration. Nothing runs from it by itself: &ldquo;Run again&rdquo; and &ldquo;Modify&rdquo; hand
+            the steps to the model in the chat, and what it then asks to run is checked and waits for your
+            decision like any other request.</p>
+        </details>
+      </section>
+    </div>
+    <div class="side-foot">
+      <div class="theme-switch" role="group" aria-label="Theme">
+        <button type="button" data-theme-choice="system" aria-pressed="true">System</button>
+        <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+        <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+  </aside>
+
+  <main id="conversation" class="conversation" aria-labelledby="chat-heading">
+    <section id="chat" class="chat" aria-labelledby="chat-heading">
+      <h2 id="chat-heading" class="sr-only">Chat</h2>
       <div id="chat-body" class="chat-body"></div>
+      <section id="approvals" class="tray" aria-labelledby="approvals-heading" tabindex="-1" hidden>
+        <h2 id="approvals-heading" class="tray-heading">Waiting for your decision</h2>
+        <p id="approvals-problem" class="card-error" role="alert"></p>
+        <div id="approval-cards" class="approval-cards"></div>
+      </section>
+      <div id="composer-slot" class="composer-slot"></div>
+      <div class="column-foot">
+        <p id="composer-help" class="hint" hidden>Enter sends, Shift+Enter starts a new line.</p>
+        <p id="approvals-empty" class="empty-status" tabindex="-1">Nothing is waiting for your decision.</p>
+      </div>
     </section>
+  </main>
 
-    <section id="automations" class="panel automations" aria-labelledby="automations-heading" hidden>
-      <h2 id="automations-heading">Saved automations</h2>
-      <p class="help">A saved automation is a list of protocol steps kept in a file next to the lab's
-        configuration. Nothing runs from it by itself: &ldquo;Run again&rdquo; and &ldquo;Modify&rdquo; hand
-        the steps to the model in the chat, and what it then asks to run is checked and waits for your
-        decision like any other request.</p>
-      <p id="automations-status" class="automations-status" role="status"></p>
-      <div id="automation-list" class="automation-list"><p class="empty">Loading saved automations&hellip;</p></div>
-    </section>
-  </div>
-
-  <div class="col col-side">
-    <section id="devices" class="panel devices" aria-labelledby="devices-heading">
-      <h2 id="devices-heading">Devices</h2>
+  <aside id="lab" class="lab-panel" aria-labelledby="lab-heading">
+    <h2 id="lab-heading" class="sr-only">Lab</h2>
+    <div class="lab-tabs">
+      <div class="tablist" role="tablist" aria-label="Lab">
+        <button id="tab-devices" class="tab" role="tab" type="button" aria-selected="true"
+                aria-controls="devices">Devices</button>
+        <button id="tab-activity" class="tab" role="tab" type="button" aria-selected="false"
+                aria-controls="activity">Activity</button>
+        <button id="tab-audit" class="tab" role="tab" type="button" aria-selected="false"
+                aria-controls="audit">Audit log</button>
+      </div>
+      <button id="close-lab" class="icon-btn drawer-close" type="button" aria-label="Close the Lab panel"></button>
+    </div>
+    <section id="devices" class="lab-tab devices" role="tabpanel" aria-labelledby="tab-devices">
+      <h3 id="devices-heading" class="sr-only">Devices</h3>
       <div id="device-list" class="device-list"><p class="empty">Loading devices&hellip;</p></div>
     </section>
-
-    <section id="activity" class="panel activity" aria-labelledby="activity-heading">
-      <h2 id="activity-heading">Activity</h2>
-      <h3 id="jobs-heading">Jobs</h3>
+    <section id="activity" class="lab-tab activity" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <h3 id="jobs-heading" class="sr-only">Jobs</h3>
       <div id="job-list" class="job-list" aria-labelledby="jobs-heading"><p class="empty">Loading jobs&hellip;</p></div>
-      <h3 id="audit-heading">Audit log (newest last)</h3>
+    </section>
+    <section id="audit" class="lab-tab audit-tab" role="tabpanel" aria-labelledby="tab-audit" hidden>
+      <h3 id="audit-heading" class="sr-only">Audit log (newest last)</h3>
+      <p class="lab-tab-note">Newest last.</p>
       <div id="audit-list" class="audit-list" aria-labelledby="audit-heading"><p class="empty">Loading the audit log&hellip;</p></div>
     </section>
-  </div>
-</main>
+  </aside>
+</div>
 
 <main id="signin" class="signin" aria-labelledby="signin-heading" hidden>
-  <h2 id="signin-heading">Sign in</h2>
-  <form id="signin-form" class="signin-form" autocomplete="off" novalidate>
-    <p id="signin-code-note" class="signin-code-note" hidden>A sign-in code came with the link you opened.
-      It has been removed from the address bar.</p>
-    <div class="field" id="signin-token-field">
-      <label for="signin-token">Sign-in code</label>
-      <input id="signin-token" name="token" type="password" autocomplete="off" spellcheck="false"
-             aria-describedby="signin-token-help">
-      <p id="signin-token-help" class="help">The code is shown on the terminal where labmux runs
-        (the part after <code>#token=</code> in the link). It is what authenticates you.</p>
-    </div>
-    <div class="field">
-      <label for="signin-name">Your name</label>
-      <input id="signin-name" name="operator" type="text" maxlength="64" autocomplete="off" spellcheck="false"
-             aria-describedby="signin-name-help">
-      <p id="signin-name-help" class="help">The name is a label for the record: every decision you make is
-        recorded as yours (&ldquo;approved by &lt;name&gt; via console&rdquo;). It is not checked by anyone;
-        the code is what authenticates you. This browser remembers the name, never the code.</p>
-    </div>
-    <p id="signin-error" class="form-error" role="alert"></p>
-    <button id="signin-submit" class="btn btn-primary" type="submit">Sign in</button>
-  </form>
+  <div class="signin-card">
+    <h2 id="signin-heading">Sign in</h2>
+    <form id="signin-form" class="signin-form" autocomplete="off" novalidate>
+      <p id="signin-code-note" class="signin-code-note" hidden>A sign-in code came with the link you opened.
+        It has been removed from the address bar.</p>
+      <div class="field" id="signin-token-field">
+        <label for="signin-token">Sign-in code</label>
+        <input id="signin-token" name="token" type="password" autocomplete="off" spellcheck="false"
+               aria-describedby="signin-token-help">
+        <p id="signin-token-help" class="help">The code is shown on the terminal where labmux runs
+          (the part after <code>#token=</code> in the link). It is what authenticates you.</p>
+      </div>
+      <div class="field">
+        <label for="signin-name">Your name</label>
+        <input id="signin-name" name="operator" type="text" maxlength="64" autocomplete="off" spellcheck="false"
+               aria-describedby="signin-name-help">
+        <p id="signin-name-help" class="help">The name is a label for the record: every decision you make is
+          recorded as yours (&ldquo;approved by &lt;name&gt; via console&rdquo;). It is not checked by anyone;
+          the code is what authenticates you. This browser remembers the name, never the code.</p>
+      </div>
+      <p id="signin-error" class="form-error" role="alert"></p>
+      <button id="signin-submit" class="btn btn-primary btn-block" type="submit">Sign in</button>
+    </form>
+  </div>
 </main>
 
 <div id="announce-polite" class="sr-only" aria-live="polite" aria-atomic="false"></div>

@@ -22,6 +22,14 @@
 // hides text), parameter values are shown exactly (exactText), and which
 // steps are flagged comes from the request's data, never from reading the
 // text of a line - text that a requester partly writes.
+//
+// The layout follows a chat: a header with the emergency stop and the
+// SIMULATED / REAL HARDWARE marker (never folded away), a sidebar with the
+// conversations and the saved automations, the conversation in the middle,
+// and the Lab panel (devices, activity, audit log) on the right.  A request
+// that the conversation in view caused appears in it, under the tool call
+// that is waiting for it; any other request appears in the tray above the
+// message box.  Either way it is the same card, with the same rules.
 
 import {
   UNSAFE_MARK,
@@ -42,10 +50,16 @@ import {
   valueText,
   visible,
 } from "./dom.js";
+import { renderMarkdown } from "./markdown.js";
 import { EventStream } from "./sse.js";
 
 const $ = (id) => document.getElementById(id);
 const NAME_KEY = "labmux.operator";
+const THEME_KEY = "labmux.theme";
+const LAYOUT_KEY = "labmux.layout";
+// The Lab panel is a drawer over the conversation below this width, the sidebar below the next.
+const WIDE_LAB = window.matchMedia("(min-width: 1100px)");
+const WIDE_SIDE = window.matchMedia("(min-width: 760px)");
 // Codes of outcomes the agent writes itself (never for a job of the lab), in the terminal chat's
 // words (labmux.chat): "not run" for calls it did not hand to the lab; "no result" for calls whose
 // answer it does not have - they may have been made, and the message says what is known.
@@ -65,6 +79,15 @@ const RESOLVED_CARD_MS = 6000;
 // seconds later, a new one makes the page scroll to it): a press meant for one request
 // must not land on the button of another that has just slid under the pointer.
 const APPROVE_SETTLE_MS = 700;
+// What the line beside Deny and Approve says about Approve.  The longest of them sizes that line
+// (see whyLine): what it says must never change the card's height.
+const WHY = {
+  sending: "Sending your decision\u2026",
+  highRisk: "High risk: Approve becomes available a moment after the request appears. Read it first.",
+  moved: "This request has just appeared or moved on the page: Approve is available in a moment. Check that it is the one you mean.",
+  ready: "Approve lets the lab run exactly what is shown above.",
+  broken: "This page cannot display the request, so it cannot be approved here.",
+};
 const READ_EVERY_MS = 2000;
 const MAX_JOBS_SHOWN = 30;
 const MAX_AUDIT_SHOWN = 30;
@@ -108,8 +131,12 @@ const state = {
     closed: false,
     retry: null,
     attachment: null,
+    stick: true,
   },
   automations: { available: false, list: null, problem: "", confirmDelete: null, dialog: null },
+  // Folded on a wide window (remembered), open as a drawer on a narrow one (not remembered).
+  layout: { sideFolded: false, labFolded: false, sideOpen: false, labOpen: false },
+  watcher: null,
   timers: {},
 };
 
@@ -247,6 +274,8 @@ function showSignIn(message) {
   setConnection("signed-out");
   $("main").hidden = true;
   $("who").hidden = true;
+  $("toggle-sidebar").hidden = true;
+  $("toggle-lab").hidden = true;
   $("approvals-count").hidden = true; // what was waiting when the session ended is not known to be waiting now
   $("signin").hidden = false;
   $("mode-banner").className = "mode-banner mode-unknown";
@@ -336,8 +365,11 @@ function startConsole(session) {
   $("signin").hidden = true;
   $("main").hidden = false;
   $("who").hidden = false;
+  $("toggle-sidebar").hidden = false;
+  $("toggle-lab").hidden = false;
   $("operator-name").textContent = session.operator;
   $("lab-name").textContent = session.lab.name;
+  renderLayout();
   renderMode();
   renderChatFrame();
   renderAutomationsFrame();
@@ -345,13 +377,17 @@ function startConsole(session) {
   connectEvents();
 }
 
-// -- the frame: header, emergency stop, keyboard ---------------------------------------------
+// -- the frame: header, emergency stop, keyboard, sidebar, Lab panel, theme -------------------
 
 function wireFrame() {
   $("signin-form").addEventListener("submit", signIn);
   $("sign-out").addEventListener("click", signOut);
   $("estop").addEventListener("click", () => engageEstop("EMERGENCY STOP pressed on the operator console"));
   $("approvals-count").addEventListener("click", focusFirstCard);
+  document.querySelector(".skip-link").addEventListener("click", (event) => {
+    event.preventDefault();
+    focusApprovals();
+  });
   document.addEventListener(
     "keydown",
     (event) => {
@@ -365,18 +401,173 @@ function wireFrame() {
     },
     true,
   );
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !event.defaultPrevented && !document.querySelector("dialog[open]")) {
+      const layout = state.layout;
+      if (layout.sideOpen || layout.labOpen) closeDrawers(true);
+    }
+  });
   setInterval(tick, 1000);
   // Everything that can move an Approve button on the screen: the layout above or inside the
-  // cards changing, the page being scrolled, the window being resized.
+  // cards changing (the header, the notices, the tray, the conversation), anything being
+  // scrolled, the window being resized.
+  // (Only content that arrives keeps the conversation at its end - see toLatest - never a change
+  // of size: a card whose own lines change must not scroll itself away and back.)
   if (window.ResizeObserver) {
-    const watcher = new ResizeObserver(notePlaces);
-    for (const id of ["top", "notices", "approval-cards"]) watcher.observe($(id));
+    state.watcher = new ResizeObserver(notePlaces);
+    for (const id of ["top", "notices", "approval-cards", "chat-body"]) state.watcher.observe($(id));
   }
   window.addEventListener("scroll", notePlaces, { capture: true, passive: true });
   window.addEventListener("resize", notePlaces);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && state.openDevice) scheduleRead(0);
   });
+
+  // The sidebar and the Lab panel fold on a wide window, and open as drawers on a narrow one.
+  put($("toggle-sidebar"), icon("sidebar"));
+  put($("toggle-lab"), icon("panel"), "Lab");
+  put($("close-lab"), icon("cross"));
+  put($("new-chat"), icon("plus"), "New chat");
+  $("new-chat").addEventListener("click", () => newChat(true));
+  $("toggle-sidebar").addEventListener("click", toggleSidebar);
+  $("toggle-lab").addEventListener("click", toggleLab);
+  $("close-lab").addEventListener("click", () => closeDrawers(true));
+  $("scrim").addEventListener("click", () => closeDrawers(true));
+  WIDE_LAB.addEventListener("change", renderLayout);
+  WIDE_SIDE.addEventListener("change", renderLayout);
+  const remembered = stored(LAYOUT_KEY) || "";
+  state.layout.sideFolded = remembered.split(" ").includes("side-folded");
+  state.layout.labFolded = remembered.split(" ").includes("lab-folded");
+  renderLayout();
+
+  // The Lab panel's tabs: Devices, Activity, Audit log.
+  for (const tab of LAB_TABS) {
+    const button = $("tab-" + tab);
+    button.addEventListener("click", () => selectTab(tab));
+    button.addEventListener("keydown", (event) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      selectTab(LAB_TABS[(LAB_TABS.indexOf(tab) + step + LAB_TABS.length) % LAB_TABS.length], true);
+    });
+  }
+
+  // The theme: as the system says, or light, or dark (remembered by this browser).
+  for (const button of document.querySelectorAll("[data-theme-choice]")) {
+    button.addEventListener("click", () => {
+      store(THEME_KEY, button.dataset.themeChoice);
+      applyTheme(button.dataset.themeChoice);
+    });
+  }
+  applyTheme(stored(THEME_KEY) || "system");
+}
+
+const LAB_TABS = ["devices", "activity", "audit"];
+
+function stored(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function store(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // A browser that keeps nothing (private mode, storage turned off): the choice lasts this visit.
+  }
+}
+
+function applyTheme(choice) {
+  const root = document.documentElement;
+  if (choice === "light" || choice === "dark") root.dataset.theme = choice;
+  else delete root.dataset.theme;
+  for (const button of document.querySelectorAll("[data-theme-choice]")) {
+    button.setAttribute("aria-pressed", button.dataset.themeChoice === (choice === "light" || choice === "dark" ? choice : "system") ? "true" : "false");
+  }
+}
+
+function selectTab(name, focus = false) {
+  for (const tab of LAB_TABS) {
+    const on = tab === name;
+    $("tab-" + tab).setAttribute("aria-selected", on ? "true" : "false");
+    $(tab).hidden = !on;
+  }
+  if (focus) $("tab-" + name).focus();
+}
+
+function renderLayout() {
+  const layout = state.layout;
+  const sideDrawer = !WIDE_SIDE.matches;
+  const labDrawer = !WIDE_LAB.matches;
+  if (!sideDrawer) layout.sideOpen = false;
+  if (!labDrawer) layout.labOpen = false;
+  const shell = $("main");
+  shell.classList.toggle("side-folded", layout.sideFolded);
+  shell.classList.toggle("lab-folded", layout.labFolded);
+  shell.classList.toggle("side-open", layout.sideOpen);
+  shell.classList.toggle("lab-open", layout.labOpen);
+  const sideShown = sideDrawer ? layout.sideOpen : !layout.sideFolded;
+  const labShown = labDrawer ? layout.labOpen : !layout.labFolded;
+  const sideButton = $("toggle-sidebar");
+  sideButton.setAttribute("aria-expanded", sideShown ? "true" : "false");
+  sideButton.setAttribute("aria-label", sideShown ? "Hide the sidebar" : "Show the sidebar");
+  sideButton.title = sideShown ? "Hide the sidebar" : "Show the sidebar";
+  const labButton = $("toggle-lab");
+  labButton.setAttribute("aria-expanded", labShown ? "true" : "false");
+  labButton.title = labShown ? "Hide the Lab panel" : "Show the Lab panel";
+  $("scrim").hidden = !(layout.sideOpen || layout.labOpen);
+  // What an open drawer covers takes no focus and no clicks; the header (the emergency stop) stays.
+  $("conversation").inert = layout.sideOpen || layout.labOpen;
+  $("sidebar").inert = layout.labOpen;
+  $("lab").inert = layout.sideOpen;
+}
+
+function toggleSidebar() {
+  const layout = state.layout;
+  if (WIDE_SIDE.matches) {
+    layout.sideFolded = !layout.sideFolded;
+    rememberLayout();
+  } else {
+    layout.sideOpen = !layout.sideOpen;
+    if (layout.sideOpen) layout.labOpen = false;
+  }
+  renderLayout();
+  if (layout.sideOpen) {
+    const first = $("new-chat").hidden ? $("sidebar").querySelector("button, summary") : $("new-chat");
+    if (first) first.focus();
+  }
+}
+
+function toggleLab() {
+  const layout = state.layout;
+  if (WIDE_LAB.matches) {
+    layout.labFolded = !layout.labFolded;
+    rememberLayout();
+  } else {
+    layout.labOpen = !layout.labOpen;
+    if (layout.labOpen) layout.sideOpen = false;
+  }
+  renderLayout();
+  if (layout.labOpen) $("lab").querySelector("[role=tab][aria-selected=true]").focus();
+}
+
+function rememberLayout() {
+  const layout = state.layout;
+  store(LAYOUT_KEY, [layout.sideFolded ? "side-folded" : "", layout.labFolded ? "lab-folded" : ""].join(" ").trim());
+}
+
+// Close whichever drawer is open; with `refocus`, the focus goes back to the button that opened it.
+function closeDrawers(refocus = false) {
+  const layout = state.layout;
+  const was = layout.sideOpen ? "toggle-sidebar" : layout.labOpen ? "toggle-lab" : null;
+  if (!was) return;
+  layout.sideOpen = false;
+  layout.labOpen = false;
+  renderLayout();
+  if (refocus) $(was).focus();
 }
 
 function setConnection(kind) {
@@ -390,7 +581,7 @@ function setConnection(kind) {
     "signed-out": "signed out",
   };
   el.className = "connection conn-" + kind;
-  put(el, icon(kind === "live" ? "dot" : kind === "reconnecting" ? "hourglass" : "dot"), words[kind] || kind);
+  put(el, words[kind] || kind);
   const stale = kind === "reconnecting" || kind === "offline";
   const banner = $("stale-banner");
   banner.hidden = !stale || !state.signedIn;
@@ -426,9 +617,9 @@ function updateTitle() {
   document.title = stopped + (pending ? "(" + pending + ") " : "") + "labmux - " + lab;
   const count = $("approvals-count");
   count.hidden = !state.signedIn || pending === 0;
-  put(count, icon("flag"), pending === 1 ? "1 request waiting for you" : pending + " requests waiting for you");
+  // On the screen "2 waiting for you"; read out (and in the page's text) "2 requests waiting for you".
+  put(count, String(pending), h("span", { class: "sr-only" }, pending === 1 ? " request" : " requests"), " waiting", h("span", { class: "pill-long" }, " for you"));
   $("approvals-empty").hidden = pending > 0 || state.cards.size > 0 || !!state.approvalsProblem;
-  $("approvals").classList.toggle("has-pending", pending > 0);
 }
 
 function tick() {
@@ -579,6 +770,7 @@ function refreshLab() {
       if (data.emergency_stop) applyEstop(data.emergency_stop);
       renderMode();
       renderDevices();
+      renderStarters();
     }),
   );
 }
@@ -1027,6 +1219,7 @@ function approvalsProblem(text) {
     ? "The waiting requests could not be loaded, so requests may be waiting that this page does not show. " + text
     : "";
   updateTitle();
+  updateTray();
 }
 
 function upsertCard(req, failure) {
@@ -1038,7 +1231,10 @@ function upsertCard(req, failure) {
   }
   const card = failure ? buildBrokenCard(req, now) : buildCard(req, now);
   state.cards.set(card.id, card);
+  // In the conversation, under the tool call that asked, when this page can tell which one did;
+  // in the tray above the message box otherwise.
   $("approval-cards").append(card.el);
+  refreshToolWaits();
   updateApprove(card);
   tick();
   updateTitle();
@@ -1060,39 +1256,49 @@ function buildBrokenCard(req, now) {
     deadline: now + (typeof req.seconds_left === "number" ? req.seconds_left : 300) * 1000,
     readyAt: now,
   };
+  card.heading = "A request is waiting that this page cannot display";
   card.comment = h("textarea", { hidden: true, "aria-hidden": "true", tabindex: "-1" });
   card.timer = h("span", { class: "timer", role: "timer" });
   card.error = h("p", { class: "card-error", role: "alert" });
   card.why = h("p", { class: "approve-why" });
   card.deny = h("button", { class: "btn btn-deny", type: "button", on: { click: () => decide(card, false) } }, icon("cross"), "Deny");
   card.approve = h("button", { class: "btn btn-approve", type: "button", hidden: true, "aria-disabled": "true" }, "Approve");
-  card.outcome = h("p", { class: "card-outcome", role: "status", hidden: true });
+  card.outcome = h("p", { class: "card-outcome", role: "status", tabindex: "-1", hidden: true });
   card.el = h(
     "article",
     { class: "card risk-high broken", "data-approval-id": id },
-    h("h3", {}, icon("warning"), "A request is waiting that this page cannot display"),
+    h("div", { class: "card-head" }, h("h3", {}, icon("warning"), card.heading)),
     h(
-      "p",
-      { class: "card-error" },
-      "Request ",
-      h("code", {}, shown(id)),
-      " is waiting for a decision, but this page failed to draw it, so it cannot be approved here. Deny it, or let it expire: nothing of it runs without an approval.",
+      "div",
+      { class: "card-body" },
+      h(
+        "p",
+        { class: "card-error" },
+        "Request ",
+        h("code", {}, shown(id)),
+        " is waiting for a decision, but this page failed to draw it, so it cannot be approved here. Deny it, or let it expire: nothing of it runs without an approval.",
+      ),
+      h("p", { class: "card-meta" }, card.timer),
     ),
-    h("p", { class: "card-meta" }, card.timer),
     card.error,
-    h("div", { class: "card-actions" }, card.deny),
-    card.why,
+    h("div", { class: "card-actions" }, whyLine(card.why), card.deny),
     card.outcome,
   );
   return card;
 }
 
+// The permission prompt.  It says who asks for what, then every step on one line with every
+// parameter value as it will run (the units and allowed ranges one click away), what the
+// instrument itself says, the reasons a person is asked, the checks, a comment, and Deny and
+// Approve.  Nothing on it is less than the console showed before; most of it is just closer.
 function buildCard(req, now) {
   const id = String(req.approval_id);
   const items = Array.isArray(req.items) ? req.items : [];
   const risk = String(req.max_risk || "unknown").replace(/[^a-z_]/g, "");
   const simulatedAll = items.length > 0 && items.every((item) => item.simulated === true);
   const headingId = "card-" + id.replace(/[^A-Za-z0-9_-]/g, "_");
+  const protocol = req.kind === "protocol";
+  const plan = protocol && Array.isArray(req.plan) ? req.plan : [];
   const card = {
     id,
     req,
@@ -1104,14 +1310,14 @@ function buildCard(req, now) {
     readyAt: risk === "high" ? Math.max(now + 1500, now + (Number(req.approve_in_s) || 0) * 1000) : now + (Number(req.approve_in_s) || 0) * 1000,
   };
 
-  const devices = [...new Map(items.map((item) => [item.device_id, item])).values()];
-  const heading =
-    req.kind === "protocol"
-      ? "Protocol of " + (Array.isArray(req.plan) && req.plan.length ? req.plan.length : items.length) + " steps"
-      : items.length
-        ? visible(String(items[0].device_name || items[0].device_id) + ": " + String(items[0].command))
-        : visible(String(req.title || id));
+  const asker = visible(String(req.actor || "unknown"));
+  card.heading = protocol
+    ? asker + " asks to run a protocol of " + (plan.length ? plan.length : items.length) + " steps"
+    : items.length
+      ? asker + " asks to run " + visible(String(items[0].command)) + " on " + visible(String(items[0].device_name || items[0].device_id))
+      : asker + " asks: " + visible(String(req.title || id));
 
+  const devices = [...new Map(items.map((item) => [item.device_id, item])).values()];
   const facts = h("dl", { class: "facts" });
   const fact = (term, ...value) => facts.append(h("dt", { text: term }), h("dd", {}, ...value));
   fact("Asked by", h("span", { class: "who-asks" }, icon("person"), shown(req.actor || "unknown")), " via ", shown(req.source || "unknown"));
@@ -1136,8 +1342,8 @@ function buildCard(req, now) {
   }
   if (req.operator_only) fact("Decision", "Only a person at the console may decide this.");
 
-  const body = [];
-  if (req.kind === "protocol") {
+  const body = [facts];
+  if (protocol) {
     body.push(
       h(
         "div",
@@ -1161,35 +1367,38 @@ function buildCard(req, now) {
     }
   }
 
-  const itemBox = h("div", { class: "items" });
-  for (const item of items) itemBox.append(renderItem(item, req.kind === "protocol"));
-  body.push(itemBox);
-
-  if (req.kind === "protocol" && Array.isArray(req.plan) && req.plan.length) {
-    // Which steps need the approval is what the request's items say (those with reasons).
-    // The line itself is shown whole and as it is: parts of it are the requester's (a text
-    // parameter, a note on the step), so nothing is read out of it and no part of it is
-    // shown as if labmux had said it.
+  if (protocol && plan.length) {
+    // Every step of the plan, in order, on one line each: the line exactly as the lab wrote it
+    // (parts of it are the requester's - a text parameter, a note on the step - so nothing is
+    // read out of it and no part of it is shown as if labmux had said it).  Which steps need the
+    // approval is what the request's items say (those with reasons), never the text of a line.
     const flagged = new Set(
-      items.filter((item) => item.step && Array.isArray(item.reasons) && item.reasons.length).map((item) => item.step),
+      items.filter((item) => item.step && Array.isArray(item.reasons) && item.reasons.length).map((item) => Number(item.step)),
     );
-    const plan = h("ol", { class: "plan" });
-    req.plan.forEach((line, index) => {
-      const isFlagged = flagged.has(index + 1);
-      plan.append(
-        h(
-          "li",
-          { class: isFlagged ? "flagged" : "" },
-          h("code", {}, shown(line)),
-          isFlagged ? h("span", { class: "flag" }, icon("flag"), "needs approval") : null,
-        ),
-      );
+    const byStep = new Map(items.filter((item) => item.step).map((item) => [Number(item.step), item]));
+    const list = h("ol", { class: "plan steps" });
+    plan.forEach((line, index) => {
+      list.append(renderStep({ number: index + 1, line, item: byStep.get(index + 1) || null, flagged: flagged.has(index + 1) }));
     });
-    body.push(h("h4", { text: "The whole plan, in order" }), plan);
+    // An item that is not a line of the plan (it should not happen) is still shown, whole.
+    const extra = items.filter((item) => !(Number(item.step) >= 1 && Number(item.step) <= plan.length));
+    body.push(h("h4", { text: "The whole plan, in order" }), list);
+    if (extra.length) {
+      body.push(h("ul", { class: "steps" }, extra.map((item) => renderStep({ number: item.step || null, line: item.call || "", item, flagged: true }))));
+    }
+  } else {
+    body.push(
+      h("h4", { text: "What will run" }),
+      h(
+        protocol ? "ol" : "ul",
+        { class: "steps" + (protocol ? " plan" : "") },
+        items.map((item) => renderStep({ number: protocol ? item.step || null : null, line: item.call || "", item, flagged: false, single: !protocol })),
+      ),
+    );
   }
 
   const reasons = [...new Set([...(req.reasons || [])].map(String))];
-  if (reasons.length) body.push(h("ul", { class: "reasons" }, reasons.map((reason) => h("li", {}, shown(reason)))));
+  if (reasons.length) body.push(h("h4", { text: "Why you are asked" }), h("ul", { class: "reasons" }, reasons.map((reason) => h("li", {}, shown(reason)))));
 
   const required = Array.isArray(req.required_checks) ? req.required_checks.map(String) : [];
   const checks = h("fieldset", { class: "checks" });
@@ -1204,23 +1413,26 @@ function buildCard(req, now) {
   } else {
     checks.append(h("legend", { text: "Operator checks" }), h("p", { class: "muted", text: "This request names no checks." }));
   }
+  body.push(checks);
 
   const commentId = headingId + "-comment";
   card.comment = h("textarea", { id: commentId, rows: "1", maxlength: "500" });
-  const comment = h("div", { class: "field comment" }, h("label", { for: commentId, text: "Comment (optional, recorded with your decision)" }), card.comment);
+  body.push(h("div", { class: "field comment" }, h("label", { for: commentId, text: "Comment (optional, recorded with your decision)" }), card.comment));
 
   card.timer = h("span", { class: "timer", role: "timer" });
-  const meta = h(
-    "p",
-    { class: "card-meta" },
-    "Request ",
-    h("code", {}, shown(id)),
-    " \u00b7 digest ",
-    h("code", {}, shown(req.digest || "")),
-    " \u00b7 job ",
-    h("code", {}, shown(req.job_id || "")),
-    " \u00b7 ",
-    card.timer,
+  body.push(
+    h(
+      "p",
+      { class: "card-meta" },
+      "Request ",
+      h("code", {}, shown(id)),
+      " \u00b7 digest ",
+      h("code", {}, shown(req.digest || "")),
+      " \u00b7 job ",
+      h("code", {}, shown(req.job_id || "")),
+      " \u00b7 ",
+      card.timer,
+    ),
   );
 
   card.error = h("p", { class: "card-error", role: "alert" });
@@ -1232,32 +1444,55 @@ function buildCard(req, now) {
     icon("check"),
     "Approve",
   );
-  card.outcome = h("p", { class: "card-outcome", role: "status", hidden: true });
+  card.outcome = h("p", { class: "card-outcome", role: "status", tabindex: "-1", hidden: true });
 
   card.el = h(
     "article",
     { class: "card risk-" + risk, "aria-labelledby": headingId, "data-approval-id": id },
     h(
       "div",
-      { class: "card-top" },
-      h("span", { class: "mode-tag " + (simulatedAll ? "mode-sim" : "mode-real") }, icon(simulatedAll ? "sim" : "warning"), simulatedAll ? "SIMULATED" : "REAL HARDWARE"),
-      h("span", { class: "risk-badge risk-" + risk }, icon(risk === "high" ? "warning" : "flag"), riskWords(risk)),
+      { class: "card-head" },
+      h("h3", { id: headingId }, icon(risk === "high" ? "warning" : "flag"), longText(card.heading)),
+      h(
+        "div",
+        { class: "card-badges" },
+        h("span", { class: "risk-badge risk-" + risk }, icon(risk === "high" ? "warning" : "flag"), riskWords(risk)),
+        h("span", { class: "mode-tag " + (simulatedAll ? "mode-sim" : "mode-real") }, icon(simulatedAll ? "sim" : "warning"), simulatedAll ? "SIMULATED" : "REAL HARDWARE"),
+      ),
     ),
-    h("h3", { id: headingId }, longText(heading)),
-    facts,
-    body,
-    checks,
-    comment,
-    meta,
+    h("div", { class: "card-body" }, body),
     card.error,
-    h("div", { class: "card-actions" }, card.deny, card.approve),
-    card.why,
+    // Why Approve is (not yet) available sits beside the buttons, so that its changing does not
+    // change the card's height - and so does not move the buttons.
+    h("div", { class: "card-actions" }, whyLine(card.why), card.deny, card.approve),
     card.outcome,
   );
   return card;
 }
 
-function renderItem(item, inProtocol) {
+// One step of a request: its line (every parameter value as it will run), its risk, whether it is
+// a reason for asking, and under it what the instrument says, when it starts, why it needs the
+// approval - and, one click away, the parameter table with units and allowed ranges.
+function renderStep({ number, line, item, flagged, single = false }) {
+  const risk = item ? String(item.risk || "unknown").replace(/[^a-z_]/g, "") : "";
+  const tags = [];
+  if (item && !single) tags.push(h("span", { class: "risk-badge small risk-" + risk }, visible(riskWords(item.risk))));
+  if (flagged) tags.push(h("span", { class: "flag" }, icon("flag"), "needs approval"));
+  return h(
+    "li",
+    { class: flagged ? "flagged" : null },
+    h(
+      "div",
+      { class: "step-line" },
+      number !== null && number !== undefined ? h("span", { class: "step-no" }, visible(number)) : null,
+      h("code", { class: "step-call" }, shown(line)),
+      tags.length ? h("span", { class: "step-tags" }, tags) : null,
+    ),
+    item ? stepDetails(item, single) : null,
+  );
+}
+
+function stepDetails(item, single) {
   const params = item.params && typeof item.params === "object" ? Object.entries(item.params) : [];
   const units = item.units || {};
   const ranges = item.ranges || {};
@@ -1284,7 +1519,6 @@ function renderItem(item, inProtocol) {
       )
     : h("p", { class: "muted", text: "No parameters." });
   const reasons = [...new Set((Array.isArray(item.reasons) ? item.reasons : []).map(String))];
-  const risk = String(item.risk || "unknown").replace(/[^a-z_]/g, "");
   // What the instrument itself reports about this command: the driver's text, shown as such.
   const said = Array.isArray(item.instrument_notes) ? item.instrument_notes.map(String) : [];
   const earliest = Number(item.earliest_start_s) || 0;
@@ -1292,31 +1526,28 @@ function renderItem(item, inProtocol) {
   const when = [];
   if (earliest > 0) when.push("starts no earlier than " + duration(earliest) + " after your approval");
   if (latest > earliest) when.push("the waits before it can take up to " + duration(latest));
+  const summary = item.summary ? h("p", { class: "summary muted" }, shown(item.summary)) : null;
   return h(
     "div",
-    { class: "item risk-" + risk },
-    h(
-      "p",
-      { class: "item-head" },
-      inProtocol && item.step ? h("span", { class: "step", text: "Step " + visible(item.step) }) : null,
-      h("span", { class: "command" }, "Command ", h("strong", {}, shown(item.command))),
-      " on ",
-      h("code", {}, shown(item.device_id)),
-      h("span", { class: "risk-badge small risk-" + risk }, visible(riskWords(item.risk))),
-    ),
-    h("p", { class: "call" }, h("code", {}, shown(item.call || ""))),
-    table,
-    item.summary ? h("p", { class: "summary muted" }, shown(item.summary)) : null,
+    { class: "step-extra" },
+    single ? summary : null,
     when.length ? h("p", { class: "item-when" }, icon("hourglass"), "When: " + when.join("; ") + ".") : null,
     said.length
       ? h(
           "div",
           { class: "instrument-says" },
           h("p", { class: "requester-label", text: "The instrument says (the driver's words, not labmux's):" }),
-          h("ul", {}, said.map((line) => h("li", {}, shown(line)))),
+          h("ul", {}, said.map((text) => h("li", {}, shown(text)))),
         )
       : null,
-    reasons.length ? h("ul", { class: "reasons" }, reasons.map((reason) => h("li", {}, shown(reason)))) : null,
+    reasons.length ? h("ul", { class: "reasons step-why", "aria-label": "Why this step needs the approval" }, reasons.map((reason) => h("li", {}, shown(reason)))) : null,
+    h(
+      "details",
+      { class: "step-params" },
+      h("summary", {}, params.length ? "Parameters: units and allowed ranges" : "Parameters"),
+      single ? null : summary,
+      table,
+    ),
   );
 }
 
@@ -1339,33 +1570,43 @@ function notePlaces() {
   for (const card of state.cards.values()) notePlace(card);
 }
 
+// The line beside Deny and Approve.  Its box is as tall as the longest thing it can say (a hidden
+// copy of that text shares its grid cell), so that what it says never changes the card's height.
+// It must not: a card that changes height moves its own Approve button and the cards around it
+// (the tray keeps its bottom edge, the conversation keeps to its end), a moved button rests
+// again, and resting changes what this line says - round and round, Approve never available.
+function whyLine(why) {
+  const longest = Object.values(WHY).reduce((a, b) => (b.length > a.length ? b : a));
+  return h("div", { class: "approve-why-box" }, why, h("p", { class: "approve-why approve-why-sizer", "aria-hidden": "true" }, longest));
+}
+
 function updateApprove(card) {
   if (card.resolved) return;
   if (card.broken) {
-    card.blocked = "This page cannot display the request, so it cannot be approved here.";
+    card.blocked = WHY.broken;
     card.deny.setAttribute("aria-disabled", card.busy ? "true" : "false");
-    card.why.textContent = card.busy ? "Sending your decision\u2026" : card.blocked;
+    card.why.textContent = card.busy ? WHY.sending : card.blocked;
     return;
   }
   const missing = card.checks.filter((check) => !check.input.checked).length;
   const wait = card.readyAt - performance.now();
   const settle = card.movedAt + APPROVE_SETTLE_MS - performance.now();
   let why = "";
-  if (card.busy) why = "Sending your decision\u2026";
+  if (card.busy) why = WHY.sending;
   else if (missing) why = "Approve is available once every check is ticked (" + missing + " left).";
   else if (wait > 0) {
-    why = "High risk: Approve becomes available a moment after the request appears. Read it first.";
+    why = WHY.highRisk;
     clearTimeout(card.waitTimer);
     card.waitTimer = setTimeout(() => updateApprove(card), wait + 30);
   } else if (settle > 0) {
-    why = "This request has just appeared or moved on the page: Approve is available in a moment. Check that it is the one you mean.";
+    why = WHY.moved;
     clearTimeout(card.waitTimer);
     card.waitTimer = setTimeout(() => updateApprove(card), settle + 30);
   }
   card.blocked = why;
   card.approve.setAttribute("aria-disabled", why ? "true" : "false");
   card.deny.setAttribute("aria-disabled", card.busy ? "true" : "false");
-  card.why.textContent = why || "Approve lets the lab run exactly what is shown above.";
+  card.why.textContent = why || WHY.ready;
 }
 
 async function decide(card, approved) {
@@ -1423,7 +1664,8 @@ function resolveCard(body) {
   if (card.resolved) return;
   card.resolved = true;
   clearTimeout(card.waitTimer);
-  const by = body.approver ? visible(" by " + body.approver + (body.channel ? " via " + body.channel : "")) : "";
+  const at = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  const by = body.approver ? visible(" by " + body.approver + (body.channel ? " via " + body.channel : "")) + " at " + at : "";
   const words = {
     approved: "Approved" + by + ". The lab runs it now.",
     denied: "Denied" + by + ". Nothing was run.",
@@ -1442,7 +1684,11 @@ function resolveCard(body) {
     const who = first.approver ? " by " + visible(first.approver) + (first.channel ? " (" + visible(first.channel) + ")" : "") : "";
     text = "Already " + verdict + who + ": your answer was not taken.";
   }
-  card.el.classList.add("resolved", "outcome-" + outcome.replace(/[^a-z_]/g, "-"));
+  card.outcomeText = text;
+  card.outcomeClass = "outcome-" + outcome.replace(/[^a-z_]/g, "-");
+  // The card folds to one line; what had the focus in it hands it to that line.
+  const hadFocus = card.el.contains(document.activeElement);
+  card.el.classList.add("resolved", card.outcomeClass);
   card.outcome.hidden = false;
   put(card.outcome, icon(outcome === "approved" ? "check" : "cross"), text);
   card.timer.textContent = "";
@@ -1451,29 +1697,99 @@ function resolveCard(body) {
     el.setAttribute("aria-disabled", "true");
     if (el.tagName !== "BUTTON") el.disabled = true;
   }
+  if (hadFocus) card.outcome.focus({ preventScroll: true });
   announce("Request " + describeRequest(card.req) + ": " + text);
   updateTitle();
   refreshToolWaits();
   setTimeout(() => removeCard(card), RESOLVED_CARD_MS);
 }
 
+// A decided card leaves the tray; in the conversation it stays as one line of the record.
 function removeCard(card) {
   const hadFocus = card.el.contains(document.activeElement);
-  card.el.remove();
+  const home = card.el.parentNode;
+  let line = null;
+  if (home && home !== $("approval-cards") && home.isConnected) {
+    line = h(
+      "p",
+      { class: "card-decided " + (card.outcomeClass || ""), tabindex: "-1" },
+      h("span", { class: "corner", "aria-hidden": "true" }, "\u23bf"),
+      h("span", { class: "card-decided-text" }, card.outcomeText || "Decided."),
+    );
+    card.el.replaceWith(line);
+  } else {
+    card.el.remove();
+  }
   state.cards.delete(card.id);
   updateTitle();
+  updateTray();
   if (hadFocus) {
     const next = pendingCards()[0];
     if (next) next.deny.focus();
-    else $("approvals").focus();
+    else if (line) line.focus();
+    else focusApprovals();
   }
+}
+
+// Where each waiting card belongs: under the tool call of the conversation in view that is
+// waiting for it, or in the tray above the message box (requests of another chat, an MCP
+// client, the command line, or one this page cannot place).  A card that moves rests its
+// Approve button again (notePlace), like any card that moves on the screen.
+function placeCards() {
+  const tray = $("approval-cards");
+  const homes = new Map();
+  for (const tool of state.chat.tools.values()) {
+    if (tool.waitFor && !homes.has(tool.waitFor) && tool.cardSlot && tool.cardSlot.isConnected) homes.set(tool.waitFor, tool.cardSlot);
+  }
+  for (const card of state.cards.values()) {
+    if (card.resolved) continue; // a decided card stays where it was decided
+    const home = homes.get(card.id) || tray;
+    if (card.el.parentNode !== home) {
+      const active = card.el.contains(document.activeElement) ? document.activeElement : null;
+      home.append(card.el);
+      if (active) active.focus({ preventScroll: true });
+      if (home !== tray) toLatest();
+      notePlace(card);
+    }
+  }
+  updateTray();
+}
+
+// The cards of a transcript that is about to be emptied go back to the tray, so that a waiting
+// request is never taken off the page with the conversation it came from.
+function rescueCards() {
+  const tray = $("approval-cards");
+  for (const card of state.cards.values()) {
+    if (!card.resolved && card.el.parentNode !== tray) {
+      tray.append(card.el);
+      notePlace(card);
+    }
+  }
+  for (const tool of state.chat.tools.values()) tool.waitFor = null;
+  updateTray();
+}
+
+function updateTray() {
+  const cards = $("approval-cards");
+  $("approvals").hidden = cards.childElementCount === 0 && !state.approvalsProblem;
+}
+
+function focusCard(card) {
+  closeDrawers();
+  card.el.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  card.deny.focus({ preventScroll: true });
 }
 
 function focusFirstCard() {
   const first = pendingCards()[0];
-  if (!first) return;
-  first.el.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-  first.deny.focus({ preventScroll: true });
+  if (first) focusCard(first);
+}
+
+function focusApprovals() {
+  const first = pendingCards()[0];
+  if (first) focusCard(first);
+  else if (!$("approvals").hidden) $("approvals").focus();
+  else $("approvals-empty").focus();
 }
 
 function prefersReducedMotion() {
@@ -1547,10 +1863,10 @@ function buildDeviceRow(device) {
   const id = String(device.id);
   const key = id.replace(/[^A-Za-z0-9_-]/g, "_");
   const row = { id };
-  row.name = h("h3", { class: "device-name" });
+  row.name = h("h4", { class: "device-name" });
   row.state = h("span", { class: "state" });
   row.tag = h("span", { class: "tag" });
-  row.caps = h("p", { class: "caps muted" });
+  row.caps = h("p", { class: "caps" });
   row.result = h("div", { class: "device-result", role: "status" });
   row.detail = h("div", { class: "device-detail", id: "device-detail-" + key, hidden: true });
   row.toggle = h(
@@ -1562,9 +1878,12 @@ function buildDeviceRow(device) {
   row.el = h(
     "article",
     { class: "device", "data-device-id": id },
-    h("div", { class: "device-head" }, row.name, row.state),
-    h("div", { class: "device-sub" }, row.tag, row.caps),
-    h("div", { class: "device-actions" }, row.toggle, row.stop),
+    h(
+      "div",
+      { class: "device-row" },
+      h("div", { class: "device-main" }, row.name, h("p", { class: "device-meta" }, row.state, row.tag), row.caps),
+      h("div", { class: "device-actions" }, row.toggle, row.stop),
+    ),
     row.result,
     row.detail,
   );
@@ -1578,6 +1897,8 @@ function renderDeviceHead(row) {
   row.tag.className = "tag " + (device.simulated ? "tag-sim" : "tag-real");
   row.tag.textContent = device.simulated ? "simulated" : "real hardware";
   row.caps.textContent = Array.isArray(device.capabilities) && device.capabilities.length ? device.capabilities.join(", ") : "";
+  row.caps.title = row.caps.textContent;
+  row.caps.hidden = !row.caps.textContent;
   row.stop.setAttribute("aria-label", "Stop " + name);
   row.toggle.setAttribute("aria-label", "Details of " + name);
 }
@@ -1587,10 +1908,8 @@ function renderDeviceState(row, id) {
   const word = String(info.state || "unknown");
   const label = STATE_WORDS[word] || word;
   row.state.className = "state state-" + word.replace(/[^a-z_]/g, "");
-  const iconName = { idle: "check", busy: "hourglass", error: "warning", disconnected: "cross" }[word] || "dot";
   put(
     row.state,
-    icon(iconName),
     label,
     info.busy_with ? h("span", { class: "detail" }, " (", longText(valueText(info.busy_with)), ")") : null,
     info.error ? h("span", { class: "detail" }, ": ", longText(errorText(info.error))) : null,
@@ -1717,14 +2036,14 @@ async function openDevicePanel(id) {
   });
   put(
     row.detail,
-    h("h4", { text: "Properties (refreshed every 2 s while open)" }),
+    h("h5", { text: "Properties (refreshed every 2 s while open)" }),
     props.length
       ? h("table", { class: "props" }, h("thead", {}, h("tr", {}, ["Property", "Value", "Unit"].map((t) => h("th", { scope: "col", text: t })))), row.values)
       : h("p", { class: "muted", text: "This device has no properties." }),
     row.readNote,
-    h("h4", { text: "Commands it offers (for reference; this page does not send commands)" }),
+    h("h5", { text: "Commands it offers (for reference; this page does not send commands)" }),
     commandItems.length ? h("ul", { class: "commands" }, commandItems) : h("p", { class: "muted", text: "No commands." }),
-    h("h4", { text: "About this device" }),
+    h("h5", { text: "About this device" }),
     facts,
   );
   scheduleRead(0);
@@ -1817,6 +2136,8 @@ function renderJobs() {
   const active = jobs.filter(isActive).sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
   const done = jobs.filter((job) => !isActive(job)).sort((a, b) => when(b) - when(a));
   const shown = [...active, ...done].slice(0, MAX_JOBS_SHOWN);
+  // The Activity tab says how many jobs are under way, so that they are not out of mind behind it.
+  put($("tab-activity"), "Activity", active.length ? h("span", { class: "tab-count" }, String(active.length)) : null);
   keepFocus(list, () => {
     if (!shown.length) {
       put(list, h("p", { class: "empty", text: "No jobs yet. Jobs appear here when anyone asks the lab to act." }));
@@ -2015,6 +2336,7 @@ function renderAutomations() {
       h("ul", { class: "automations-list" }, a.list.map((item) => automationEntry(item, blocked))),
     );
   });
+  renderStarters();
 }
 
 function automationEntry(item, blocked) {
@@ -2031,7 +2353,7 @@ function automationEntry(item, blocked) {
     item.error ? h("p", { class: "job-error" }, icon("warning"), "This file cannot be used: ", longText(valueText(item.error))) : null,
     h(
       "p",
-      { class: "muted" },
+      { class: "automation-meta" },
       steps + (steps === 1 ? " step" : " steps"),
       devices.length ? h("span", {}, " \u00b7 devices: ", longText(devices.join(", "))) : null,
       item.saved_at ? h("span", {}, " \u00b7 saved " + savedWhen(item.saved_at)) : null,
@@ -2040,7 +2362,7 @@ function automationEntry(item, blocked) {
     confirming
       ? h(
           "div",
-          { class: "automation-actions", role: "group", "aria-label": "Confirm deleting " + name },
+          { class: "automation-actions confirming", role: "group", "aria-label": "Confirm deleting " + name },
           h("span", {}, "Delete \u201c", longText(name), "\u201d? The file is removed; jobs already run are not affected. "),
           h("button", { class: "btn btn-stop", type: "button", "data-focus-key": key("yes"), on: { click: () => deleteAutomation(name) } }, "Yes, delete"),
           h("button", { class: "btn btn-quiet", type: "button", "data-focus-key": key("no"), on: { click: () => confirmDelete(null) } }, "Keep it"),
@@ -2122,14 +2444,13 @@ async function runAgain(name) {
   const message = 'Run the saved automation "' + name + '" again: validate it with a dry run, show me the plan, then run it.\n\n' + handback.text;
   if (await postMessage(message)) {
     automationStatus("Sent \u201c" + name + "\u201d to the chat; the model validates it and asks before anything runs.");
-    $("chat").scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    closeDrawers();
   } else {
     automationStatus("\u201c" + name + "\u201d was not sent: " + state.chat.error.textContent, true);
   }
 }
 
 async function modifyAutomation(name) {
-  const c = state.chat;
   let handback;
   try {
     handback = await fetchHandback(name);
@@ -2138,10 +2459,23 @@ async function modifyAutomation(name) {
     return;
   }
   setAttachment(handback);
-  c.input.value = 'Change the saved automation "' + name + '": ';
-  c.input.focus();
-  c.input.setSelectionRange(c.input.value.length, c.input.value.length);
+  closeDrawers();
+  fillComposer('Change the saved automation "' + name + '": ');
   automationStatus("The steps of \u201c" + name + "\u201d are attached to your next chat message. Say what to change and send it.");
+}
+
+// A starter of the empty conversation: the saved steps attached, and the sentence that "Run again"
+// sends, in the message box - nothing is sent until the person sends it.
+async function attachToRun(name) {
+  let handback;
+  try {
+    handback = await fetchHandback(name);
+  } catch (error) {
+    automationStatus("\u201c" + name + "\u201d could not be loaded: " + problemText(error), true);
+    return;
+  }
+  setAttachment(handback);
+  fillComposer('Run the saved automation "' + name + '" again: validate it with a dry run, show me the plan, then run it.');
 }
 
 function setAttachment(attachment) {
@@ -2160,9 +2494,7 @@ function setAttachment(attachment) {
       "span",
       { class: "chip" },
       icon("flag"),
-      "attached: ",
-      longText(attachment.name),
-      ", " + stepsWords(attachment.steps),
+      h("span", {}, "attached: ", longText(attachment.name), ", " + stepsWords(attachment.steps)),
       h(
         "button",
         {
@@ -2213,7 +2545,7 @@ function saveButton(job) {
       "aria-label": "Save job " + job.job_id + " as an automation",
       on: { click: () => openSaveDialog(job) },
     },
-    "Save",
+    "Save as an automation",
   );
 }
 
@@ -2310,11 +2642,29 @@ async function submitSave(replace) {
 }
 
 // -- chat ------------------------------------------------------------------------------------
+//
+// The conversation is the middle of the page: the person's messages as bubbles on the right, the
+// model's answers as prose (its Markdown drawn by markdown.js), and what the model does as one
+// line per tool call - a bullet for its state, the tool's name, a short summary of its arguments,
+// and under it one line that summarises the result; the details are one click away.
 
 function renderChatFrame() {
   const box = $("chat-body");
   const chat = state.session.chat || {};
+  const c = state.chat;
+  // A fresh frame (after signing in again) has an empty transcript: open the chat anew.
+  closeChatStream();
+  c.current = null;
+  c.tools.clear();
+  $("new-chat").hidden = !chat.available;
+  $("chats").hidden = !chat.available;
+  $("composer-help").hidden = !chat.available;
+  put($("composer-slot"));
   if (!chat.available) {
+    c.transcript = null;
+    c.thread = null;
+    c.input = null;
+    c.listEl = null;
     put(
       box,
       h(
@@ -2333,30 +2683,30 @@ function renderChatFrame() {
     );
     return;
   }
-  const c = state.chat;
-  // A fresh frame (after signing in again) has an empty transcript: open the chat anew.
-  closeChatStream();
-  c.current = null;
-  c.listEl = h("ul", { class: "chat-list", "aria-label": "Conversations" });
-  c.newButton = h("button", { class: "btn", type: "button", on: { click: () => newChat(true) } }, "New chat");
-  c.closeButton = h("button", { class: "btn btn-quiet", type: "button", on: { click: closeCurrentChat } }, "Close this chat");
-  c.transcript = h("div", { class: "transcript", role: "log", "aria-label": "Conversation with the model", "aria-live": "off", tabindex: "0" });
+  c.listEl = $("chat-list");
+  c.thread = h("div", { class: "thread" });
+  c.transcript = h("div", { class: "transcript", role: "log", "aria-label": "Conversation with the model", "aria-live": "off", tabindex: "0" }, c.thread);
+  c.jump = h("button", { class: "jump-latest", type: "button", hidden: true, on: { click: () => toLatest(true) } }, icon("arrow-down"), "Jump to the latest");
   c.statusEl = h("p", { class: "chat-status", role: "status" });
-  c.input = h("textarea", { id: "composer-input", rows: "3", "aria-describedby": "composer-help", maxlength: String((state.session.console && state.session.console.max_message_chars) || 8000) });
-  c.send = h("button", { class: "btn btn-primary", type: "submit" }, "Send");
-  c.stop = h("button", { class: "btn btn-stop-turn", type: "button", hidden: true, on: { click: stopTurn } }, icon("pause"), "Stop the model");
+  c.input = h("textarea", {
+    id: "composer-input",
+    rows: "1",
+    placeholder: "Describe what the bench should do",
+    "aria-describedby": "composer-help",
+    maxlength: String((state.session.console && state.session.console.max_message_chars) || 8000),
+  });
+  c.send = h("button", { class: "round-btn send-btn", type: "submit", "aria-label": "Send", title: "Send (Enter)" }, icon("arrow-up"));
+  c.stop = h("button", { class: "round-btn btn-stop-turn", type: "button", hidden: true, "aria-label": "Stop the model", title: "Stop the model", on: { click: stopTurn } }, icon("square"));
   c.error = h("p", { class: "form-error", role: "alert" });
   c.attachmentEl = h("div", { class: "composer-attachment", hidden: true });
   c.attachment = null;
+  c.stick = true;
   const form = h(
     "form",
     { class: "composer", novalidate: true },
-    h("label", { for: "composer-input", text: "Message to the model" }),
-    c.input,
-    c.attachmentEl,
-    h("p", { id: "composer-help", class: "help", text: "Enter sends, Shift+Enter starts a new line. What the model asks to do that needs a decision appears above, under \u201cWaiting for your decision\u201d." }),
-    c.error,
-    h("div", { class: "composer-actions" }, c.send, c.stop),
+    c.statusEl,
+    h("label", { for: "composer-input", class: "sr-only", text: "Message to the model" }),
+    h("div", { class: "composer-box" }, c.attachmentEl, c.input, h("div", { class: "composer-row" }, c.error, c.send, c.stop)),
   );
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -2368,9 +2718,56 @@ function renderChatFrame() {
       sendMessage();
     }
   });
-  put(box, h("div", { class: "chat-bar" }, h("nav", { "aria-label": "Conversations" }, c.listEl), h("div", { class: "chat-bar-actions" }, c.newButton, c.closeButton)), c.transcript, c.statusEl, form);
+  c.input.addEventListener("input", autogrow);
+  // Unpinned only when the person scrolls up: the scroll events of this page's own scrolling, and
+  // the content growing under them, leave it pinned.
+  c.lastTop = 0;
+  c.transcript.addEventListener(
+    "scroll",
+    () => {
+      const top = c.transcript.scrollTop;
+      if (nearBottom(c.transcript)) c.stick = true;
+      else if (top < c.lastTop - 2) c.stick = false;
+      c.lastTop = top;
+      c.jump.hidden = c.stick;
+    },
+    { passive: true },
+  );
+  if (state.watcher) state.watcher.observe(c.thread);
+  put(box, c.transcript, c.jump);
+  put($("composer-slot"), form);
   renderChatList();
   renderTranscriptEmpty();
+}
+
+// The message box grows with what is typed, up to two fifths of the window.
+function autogrow() {
+  const input = state.chat.input;
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight + 2, Math.round(window.innerHeight * 0.4)) + "px";
+  toLatest();
+}
+
+function fillComposer(text) {
+  const c = state.chat;
+  if (!c.input) return;
+  c.input.value = text;
+  autogrow();
+  c.input.focus();
+  c.input.setSelectionRange(c.input.value.length, c.input.value.length);
+}
+
+// The conversation keeps to its end while the model writes, unless the person has scrolled up.
+function toLatest(force = false) {
+  const c = state.chat;
+  if (!c.transcript) return;
+  if (force) c.stick = true;
+  if (c.stick) {
+    c.transcript.scrollTop = c.transcript.scrollHeight;
+    c.lastTop = c.transcript.scrollTop;
+  }
+  if (c.jump) c.jump.hidden = c.stick;
 }
 
 function refreshChats() {
@@ -2414,27 +2811,46 @@ function renderChatList() {
   keepFocus(c.listEl, () =>
     put(
       c.listEl,
-      [...c.list.values()].map((chat, index) =>
-        h(
+      [...c.list.values()].map((chat, index) => {
+        const id = chat.chat_id;
+        const title = String(chat.title || "Chat " + (index + 1));
+        const current = id === c.current;
+        return h(
           "li",
-          {},
+          { class: "chat-item" + (current ? " current" : "") },
           h(
             "button",
             {
-              class: "chat-tab" + (chat.chat_id === c.current ? " current" : ""),
+              class: "chat-tab",
               type: "button",
-              "aria-current": chat.chat_id === c.current ? "true" : null,
-              "data-focus-key": "chat-" + chat.chat_id,
-              on: { click: () => openChat(chat.chat_id) },
+              "aria-current": current ? "true" : null,
+              "data-focus-key": "chat-" + id,
+              on: {
+                click: () => {
+                  openChat(id);
+                  closeDrawers();
+                },
+              },
             },
-            clipText(chat.title || "Chat " + (index + 1)),
-            chat.busy ? h("span", { class: "busy" }, " (working)") : null,
+            clipText(title),
+            chat.busy ? h("span", { class: "busy" }, "working") : null,
           ),
-        ),
-      ),
+          h(
+            "button",
+            {
+              class: "icon-btn chat-close",
+              type: "button",
+              title: "Close this chat",
+              "aria-label": "Close this chat: " + title,
+              "data-focus-key": "close-" + id,
+              on: { click: () => closeChat(id) },
+            },
+            icon("cross"),
+          ),
+        );
+      }),
     ),
   );
-  c.closeButton.hidden = !c.current;
   const current = c.current ? c.list.get(c.current) : null;
   setBusy(!!(current && current.busy));
 }
@@ -2443,18 +2859,77 @@ function setBusy(busy) {
   const c = state.chat;
   if (!c.stop) return;
   c.stop.hidden = !busy;
+  c.send.hidden = busy;
   c.send.setAttribute("aria-disabled", busy ? "true" : "false");
   c.statusEl.textContent = busy ? "The model is working. Stop the model ends its turn; jobs it started keep running." : "";
 }
 
+// What a person can ask this bench, as starters for the message box (they fill it; they do not send).
+function starterRequests() {
+  const caps = new Set(state.labDevices.flatMap((device) => (Array.isArray(device.capabilities) ? device.capabilities.map(String) : [])));
+  const out = [{ text: "What is on the bench?" }];
+  if (caps.has("liquid_handling") && caps.has("absorbance_reading")) {
+    out.push({ text: "Make a two-fold dilution series in row A and read it at 450 nm" });
+  }
+  if (caps.has("temperature_sensing")) out.push({ text: "Read the temperature of every instrument that measures one" });
+  else if (state.labDevices.length) out.push({ text: "Read the current values of every instrument" });
+  const saved = (state.automations.list || []).find((item) => item && item.name && !item.error);
+  if (saved && state.automations.available && !chatBlockedReason()) {
+    out.push({ label: "Run a saved automation: " + String(saved.name), automation: String(saved.name) });
+  }
+  return out.slice(0, 4);
+}
+
+function renderStarters() {
+  const c = state.chat;
+  if (!c.startersEl || !c.startersEl.isConnected) return;
+  keepFocus(c.startersEl, () =>
+    put(
+      c.startersEl,
+      starterRequests().map((starter, index) =>
+        h(
+          "button",
+          {
+            class: "starter",
+            type: "button",
+            "data-focus-key": "starter-" + index,
+            on: { click: () => (starter.automation ? attachToRun(starter.automation) : fillComposer(starter.text)) },
+          },
+          longText(starter.label || starter.text),
+        ),
+      ),
+    ),
+  );
+}
+
 function renderTranscriptEmpty(text) {
   const c = state.chat;
-  if (!c.transcript) return;
-  put(c.transcript, h("p", { class: "empty", text: text || "No conversation yet. Write a message below to start one." }));
+  if (!c.thread) return;
+  rescueCards();
+  put(c.thread, greeting(text));
   c.tools.clear();
   c.bubble = null;
   c.thinking = null;
   c.nextIndex = 0;
+  toLatest(true);
+}
+
+function greeting(text) {
+  const c = state.chat;
+  c.startersEl = h("div", { class: "starters", role: "group", "aria-label": "Starters for the message box" });
+  c.greetingEl = h(
+    "div",
+    { class: "greeting" },
+    text ? h("p", { class: "greeting-note", text }) : null,
+    h("p", { class: "greeting-title", text: "What should the bench do?" }),
+    h("p", {
+      class: "greeting-sub",
+      text: "Describe what you do by hand. The model looks at the instruments, writes a plan and checks it with a dry run; every request that needs your decision appears here and waits for you.",
+    }),
+    c.startersEl,
+  );
+  queueMicrotask(renderStarters);
+  return c.greetingEl;
 }
 
 async function newChat(focus) {
@@ -2463,6 +2938,7 @@ async function newChat(focus) {
     const { data } = await api("POST", "/api/chats", {});
     c.list.set(data.chat_id, data);
     openChat(data.chat_id);
+    closeDrawers();
     if (focus) c.input.focus();
     return data.chat_id;
   } catch (error) {
@@ -2471,10 +2947,8 @@ async function newChat(focus) {
   }
 }
 
-async function closeCurrentChat() {
+async function closeChat(id) {
   const c = state.chat;
-  if (!c.current) return;
-  const id = c.current;
   try {
     await api("DELETE", "/api/chats/" + encodeURIComponent(id), {});
     chatClosed({ chat_id: id });
@@ -2496,11 +2970,13 @@ function openChat(id) {
   closeChatStream();
   c.current = id;
   c.closed = false;
-  put(c.transcript);
+  rescueCards();
+  put(c.thread, greeting());
   c.tools.clear();
   c.bubble = null;
   c.thinking = null;
   c.nextIndex = 0;
+  toLatest(true);
   renderChatList();
   connectChat(id);
 }
@@ -2534,14 +3010,16 @@ function nearBottom(el) {
 
 function chatEntry(type, entry) {
   const c = state.chat;
-  const box = c.transcript;
-  const stick = nearBottom(box);
+  if (!c.thread) return;
+  const box = c.thread;
   if (typeof entry.index === "number") {
     if (entry.index < c.nextIndex) return; // already shown (a reconnect replays from where it was)
     c.nextIndex = entry.index + 1;
   }
-  const empty = box.querySelector(":scope > .empty");
-  if (empty && type !== "hello") empty.remove();
+  if (type !== "hello" && c.greetingEl) {
+    c.greetingEl.remove();
+    c.greetingEl = null;
+  }
   switch (type) {
     case "hello":
       if (entry.chat) chatSummary(entry.chat);
@@ -2551,44 +3029,35 @@ function chatEntry(type, entry) {
       box.append(note("info", (entry.dropped || "Some") + " earlier entries are no longer kept; a conversation keeps its latest 5000."));
       break;
     case "user_message":
-      c.bubble = null;
-      c.thinking = null;
+      endBubble();
       box.append(
         h(
           "div",
           { class: "msg msg-user" },
-          h("p", { class: "msg-who" }, longText(entry.operator || "operator"), entry.ts ? h("span", { class: "muted", text: " \u00b7 " + clock(entry.ts) }) : null),
-          userText(String(entry.text || "")),
+          h("p", { class: "msg-who" }, longText(entry.operator || "operator"), entry.ts ? h("span", { text: " \u00b7 " + clock(entry.ts) }) : null),
+          h("div", { class: "msg-body" }, userText(String(entry.text || ""))),
         ),
       );
       break;
     case "text_delta":
-      if (!c.bubble) {
-        c.bubbleText = h("div", { class: "msg-text pre" });
-        const current = c.list.get(c.current);
-        c.bubble = h("div", { class: "msg msg-model" }, h("p", { class: "msg-who" }, "Model", current && current.model ? h("span", { class: "muted" }, " \u00b7 ", longText(current.model)) : null), c.bubbleText);
-        box.append(c.bubble);
-      }
-      c.bubbleText.append(String(entry.text || ""));
+      modelText(String(entry.text || ""));
       break;
     case "thinking_delta":
       if (!c.thinking) {
         c.thinkingText = h("div", { class: "pre" });
-        c.thinking = h("details", { class: "thinking" }, h("summary", {}, "The model's reasoning"), c.thinkingText);
+        c.thinking = h("details", { class: "thinking" }, h("summary", {}, "Thinking"), c.thinkingText);
         box.append(c.thinking);
       }
       c.thinkingText.append(String(entry.text || ""));
       break;
     case "reply_discarded":
-      if (c.bubble) c.bubble.classList.add("discarded");
+      if (c.bubble) c.bubble.el.classList.add("discarded");
+      endBubble();
       box.append(note("warning", "The model's reply above was withdrawn: " + valueText(entry.reason) + "."));
-      c.bubble = null;
-      c.thinking = null;
       break;
     case "tool_started":
-      c.bubble = null;
-      c.thinking = null;
-      box.append(toolStarted(entry));
+      endBubble();
+      toolStarted(entry);
       break;
     case "tool_finished":
       toolFinished(entry);
@@ -2598,8 +3067,7 @@ function chatEntry(type, entry) {
       if (entry.level === "error") announce("Error in the chat: " + entry.text, true);
       break;
     case "turn_finished":
-      c.bubble = null;
-      c.thinking = null;
+      endBubble();
       turnFinished(entry);
       break;
     case "closed":
@@ -2610,7 +3078,47 @@ function chatEntry(type, entry) {
     default:
       box.append(h("details", { class: "entry-unknown" }, h("summary", {}, "Entry: ", longText(type)), h("pre", {}, longText(prettyJson(entry)))));
   }
-  if (stick) box.scrollTop = box.scrollHeight;
+  toLatest();
+}
+
+// The model's words, drawn from Markdown as they arrive (a few times a second, not per word).
+function modelText(text) {
+  const c = state.chat;
+  if (!c.bubble) {
+    const current = c.list.get(c.current);
+    const bubble = { raw: "", timer: null };
+    bubble.textEl = h("div", { class: "msg-text md" });
+    bubble.el = h(
+      "div",
+      { class: "msg msg-model" },
+      h("p", { class: "msg-who" }, "Model", current && current.model ? h("span", {}, " \u00b7 ", longText(current.model)) : null),
+      bubble.textEl,
+    );
+    c.thread.append(bubble.el);
+    c.bubble = bubble;
+  }
+  const bubble = c.bubble;
+  bubble.raw += text;
+  if (!bubble.timer) {
+    bubble.timer = setTimeout(() => {
+      bubble.timer = null;
+      drawBubble(bubble);
+    }, 40);
+  }
+}
+
+function drawBubble(bubble) {
+  clearTimeout(bubble.timer);
+  bubble.timer = null;
+  put(bubble.textEl, renderMarkdown(bubble.raw));
+  toLatest();
+}
+
+function endBubble() {
+  const c = state.chat;
+  if (c.bubble) drawBubble(c.bubble);
+  c.bubble = null;
+  c.thinking = null;
 }
 
 function note(level, text) {
@@ -2624,114 +3132,246 @@ function note(level, text) {
   );
 }
 
-function toolTarget(args) {
+// -- tool calls ------------------------------------------------------------------------------
+
+function clipped(text, size = 48) {
+  const value = String(text);
+  return value.length > size ? value.slice(0, size - 1) + "\u2026" : value;
+}
+
+/** A short summary of a call's arguments, for its line (the full arguments are one click away). */
+function toolArgs(name, args) {
   if (!args || typeof args !== "object") return "";
-  if (args.device_id && args.command) return args.device_id + " \u00b7 " + args.command;
-  if (args.name && Array.isArray(args.steps)) return "\u201c" + args.name + "\u201d (" + args.steps.length + " steps)";
-  return String(args.device_id || args.job_id || args.name || "");
+  const params = (object) =>
+    object && typeof object === "object" && !Array.isArray(object)
+      ? Object.entries(object).map(([key, value]) => key + "=" + clipped(valueText(value), 32))
+      : [];
+  switch (name) {
+    case "execute_command":
+      return [String(args.device_id || "?") + "." + String(args.command || "?"), ...params(args.params)].join(", ");
+    case "run_protocol": {
+      const parts = [args.name ? "\u201c" + clipped(args.name, 60) + "\u201d" : "unnamed"];
+      if (Array.isArray(args.steps)) parts.push(args.steps.length + (args.steps.length === 1 ? " step" : " steps"));
+      if (args.dry_run) parts.push("dry run");
+      return parts.join(", ");
+    }
+    case "get_job":
+    case "cancel_job":
+      return [String(args.job_id || "?"), typeof args.wait_s === "number" ? "wait " + args.wait_s + " s" : null].filter(Boolean).join(", ");
+    case "read_properties":
+      return [String(args.device_id || "?"), ...(Array.isArray(args.properties) ? args.properties.map(String) : [])].join(", ");
+    case "wait":
+      return typeof args.seconds === "number" ? args.seconds + " s" : typeof args.wait_s === "number" ? args.wait_s + " s" : compactArgs(args);
+    case "emergency_stop":
+      return args.reason ? "\u201c" + clipped(args.reason, 60) + "\u201d" : "";
+    default:
+      if (args.device_id && args.command) return args.device_id + "." + args.command;
+      if (args.device_id) return String(args.device_id);
+      return compactArgs(args);
+  }
+}
+
+function compactArgs(args) {
+  const keys = Object.keys(args);
+  if (!keys.length) return "";
+  return clipped(keys.map((key) => key + "=" + valueText(args[key])).join(", "), 90);
+}
+
+function jobSummary(job) {
+  const parts = [statusWords(job.status)];
+  if (typeof job.progress === "number") parts.push(Math.round(Math.max(0, Math.min(1, job.progress)) * 100) + " %");
+  if (job.message) parts.push(String(job.message));
+  else if (job.error) parts.push(errorText(job.error));
+  return parts.join(" - ");
+}
+
+/** One line that says what a call came back with. */
+function resultSummary(name, data) {
+  if (!data || typeof data !== "object") return valueText(data);
+  if (name === "list_devices" && Array.isArray(data.devices)) {
+    return data.devices.length + (data.devices.length === 1 ? " device" : " devices") + (data.lab ? " on " + data.lab : "");
+  }
+  if (name === "describe_device" && (data.id || data.name)) {
+    const counts = [];
+    const size = (value) => (Array.isArray(value) ? value.length : value && typeof value === "object" ? Object.keys(value).length : 0);
+    if (size(data.commands)) counts.push(size(data.commands) + " commands");
+    if (size(data.properties)) counts.push(size(data.properties) + " properties");
+    return [String(data.name || data.id), [data.vendor, data.model].filter(Boolean).join(" "), counts.join(", ")].filter(Boolean).join(" - ");
+  }
+  if (name === "read_properties" && data.properties && typeof data.properties === "object") {
+    const entries = Object.entries(data.properties);
+    const shownValues = entries.slice(0, 3).map(([key, reading]) => {
+      if (reading && reading.error) return key + " could not be read";
+      const value = reading && typeof reading === "object" && "value" in reading ? reading.value : reading;
+      const unit = reading && reading.unit ? " " + unitText(reading.unit) : "";
+      return key + " " + clipped(valueText(value), 24) + unit;
+    });
+    return shownValues.join(", ") + (entries.length > 3 ? ", \u2026 (" + entries.length + " properties)" : "");
+  }
+  if (name === "run_protocol" && typeof data.valid === "boolean" && !data.job_id) {
+    const steps = Array.isArray(data.steps) ? data.steps : [];
+    if (data.valid) {
+      const asked = steps.filter((step) => step && step.needs_approval).length;
+      return "valid - " + steps.length + (steps.length === 1 ? " step" : " steps") + ", " + asked + " need approval - nothing ran (dry run)";
+    }
+    const refused = steps.find((step) => step && (step.error || step.problem));
+    return "refused by the dry run" + (refused ? " - " + errorText(refused.error || refused.problem) : data.error ? " - " + errorText(data.error) : "");
+  }
+  if (data.job_id) return jobSummary(data);
+  if (name === "get_lab_status") {
+    const devices = data.devices && typeof data.devices === "object" ? Object.keys(data.devices).length : 0;
+    const parts = [devices + " devices"];
+    if (typeof data.active_job_count === "number") parts.push(data.active_job_count + " active jobs");
+    if (typeof data.pending_approval_count === "number") parts.push(data.pending_approval_count + " waiting for approval");
+    if (data.emergency_stop && data.emergency_stop.engaged) parts.push("EMERGENCY STOP ENGAGED");
+    return parts.join(", ");
+  }
+  if (name === "wait" && typeof data.waited_s === "number") return "waited " + duration(data.waited_s);
+  if (name === "stop_device" && data.outcome) {
+    return String(data.device_id || "") + " " + (data.outcome === "stopped" ? "accepted the stop" : data.outcome === "not_connected" ? "is not connected - not stopped" : "DID NOT CONFIRM STOPPING");
+  }
+  if (name === "emergency_stop" && data.emergency_stop) return data.emergency_stop.engaged ? "emergency stop engaged" : "emergency stop not engaged";
+  return clipped(compactJson(data), 110);
 }
 
 function toolStarted(entry) {
   const c = state.chat;
-  const tool = { entry, args: entry.arguments || {}, finished: null };
-  tool.state = h("span", { class: "tool-state running" }, icon("hourglass"), "running\u2026");
-  tool.wait = h("div", { class: "tool-wait", hidden: true });
+  const args = entry.arguments && typeof entry.arguments === "object" ? entry.arguments : {};
+  const name = String(entry.name || "tool");
+  // A call that was never run arrives without its arguments: its line shows the name alone rather
+  // than "?" for every value it did not get.
+  const call = entry.arguments ? toolArgs(name, args) : "";
+  const tool = { entry, args, finished: null, jobId: null, waitFor: null };
+  tool.state = h("span", { class: "tool-state running" }, "running\u2026");
+  tool.sumText = h("span", { class: "tool-sum-text" });
+  tool.sum = h("span", { class: "tool-sum", hidden: true }, h("span", { class: "corner", "aria-hidden": "true" }, "\u23bf"), tool.sumText);
   tool.result = h("div", { class: "tool-result" });
-  tool.job = h("div", { class: "tool-job" });
   tool.el = h(
     "details",
-    { class: "tool" },
+    { class: "tool state-running" },
     h(
       "summary",
       {},
-      h("span", { class: "tool-name" }, longText(entry.name || "tool")),
-      " ",
-      h("span", { class: "tool-target" }, longText(toolTarget(tool.args))),
-      " ",
-      tool.state,
+      h(
+        "span",
+        { class: "tool-line" },
+        h("span", { class: "tool-bullet", "aria-hidden": "true" }, "\u25cf"),
+        h(
+          "span",
+          { class: "tool-call", title: name + (call ? "(" + call + ")" : "") },
+          h("span", { class: "tool-name" }, name),
+          call ? h("span", { class: "tool-args" }, "(" + call + ")") : null,
+        ),
+        tool.state,
+      ),
+      tool.sum,
     ),
-    h("p", { class: "muted", text: "Arguments:" }),
-    h("pre", {}, longText(prettyJson(tool.args))),
-    tool.result,
+    h("div", { class: "tool-detail" }, h("p", { class: "label", text: "Arguments" }), h("pre", {}, longText(prettyJson(args))), tool.result),
   );
+  tool.wait = h("p", { class: "tool-sub tool-wait", hidden: true });
+  tool.cardSlot = h("div", { class: "tool-cardslot" });
+  tool.job = h("div", { class: "tool-sub tool-job", hidden: true });
+  tool.box = h("div", { class: "tool-box" }, tool.el, tool.wait, tool.cardSlot, tool.job);
   c.tools.set(entry.call_id, tool);
+  c.thread.append(tool.box);
   refreshToolWaits();
-  return h("div", { class: "tool-box" }, tool.el, tool.job, tool.wait);
+  return tool;
+}
+
+function setToolState(tool, kind, word) {
+  tool.el.className = "tool state-" + kind;
+  tool.state.className = "tool-state " + kind;
+  tool.state.textContent = word;
 }
 
 function toolFinished(entry) {
   const c = state.chat;
   let tool = c.tools.get(entry.call_id);
-  if (!tool) {
-    c.transcript.append(toolStarted({ call_id: entry.call_id, name: entry.name, arguments: {} }));
-    tool = c.tools.get(entry.call_id);
-  }
+  if (!tool) tool = toolStarted({ call_id: entry.call_id, name: entry.name, arguments: null });
   tool.finished = entry;
+  const name = String(tool.entry.name || entry.name || "");
   const data = entry.data && typeof entry.data === "object" ? entry.data : { value: entry.data };
   const error = data.error && typeof data.error === "object" ? data.error : null;
   const code = error ? String(error.code || "") : "";
   const parts = [];
+  let summary;
   const agentOwn = error && !own(data, "job_id") && (NOT_RUN_CODES.has(code) || NO_RESULT_CODES.has(code));
   if (agentOwn) {
     const label = NOT_RUN_CODES.has(code) ? "not run" : "no result";
-    tool.state.className = "tool-state notrun";
-    put(tool.state, icon("pause"), label);
+    setToolState(tool, "notrun", label);
     parts.push(h("p", { class: "muted" }, label[0].toUpperCase() + label.slice(1) + " (" + code + "): ", longText(errorText(error))));
+    const said = errorText(error);
+    // The lab's own message often begins with the same words ("Not run: ..."): say them once.
+    summary = said.toLowerCase().startsWith(label + ":") ? said : label + ": " + said;
   } else if (error && code === "stopped" && data.status === "cancelled") {
     // Ended by its stop (a stop command, the instrument's stop key): nothing went wrong.
-    tool.state.className = "tool-state notrun";
-    put(tool.state, icon("check"), "stopped");
+    setToolState(tool, "stopped", "stopped");
     parts.push(h("p", {}, h("strong", { text: "Stopped: " }), longText(errorText(error))));
+    summary = "stopped - " + errorText(error);
   } else if (entry.is_error || error) {
-    tool.state.className = "tool-state error";
-    put(tool.state, icon("cross"), "error");
+    setToolState(tool, "error", "error");
     parts.push(h("p", { class: "bad" }, h("strong", { text: "Error" + (code ? " (" + code + ")" : "") + ": " }), longText(errorText(error) || "the tool reported an error")));
     if (error && error.hint) parts.push(h("p", { class: "hint" }, "Hint: ", longText(String(error.hint))));
+    summary = (code ? code + ": " : "") + (errorText(error) || "the tool reported an error");
   } else {
-    tool.state.className = "tool-state ok";
-    put(tool.state, icon("check"), "ok");
+    setToolState(tool, "ok", "ok");
+    summary = resultSummary(name, data);
   }
   if (data.replayed === true) parts.push(h("p", { class: "muted", text: REPLAYED_TEXT }));
   if (data.duplicate_of_pending === true) parts.push(h("p", { class: "muted", text: DUPLICATE_TEXT }));
   const deviceStop = error && error.details && error.details.device_stop;
   if (deviceStop) parts.push(h("div", { class: "unsafe-box", role: "alert" }, h("strong", { text: "Device stop: " }), h("pre", {}, longText(prettyJson(deviceStop)))));
-  for (const text of unsafeTexts(data)) parts.push(h("p", { class: "unsafe-box", role: "alert" }, icon("warning"), longText(text)));
-  parts.push(h("p", { class: "muted", text: "What the lab answered:" }), h("pre", {}, longText(prettyJson(entry.data))));
+  const unsafe = unsafeTexts(data);
+  for (const text of unsafe) parts.push(h("p", { class: "unsafe-box", role: "alert" }, icon("warning"), longText(text)));
+  parts.push(h("p", { class: "label", text: "What the lab answered" }), h("pre", {}, longText(prettyJson(entry.data))));
   put(tool.result, parts);
-  if (deviceStop || unsafeTexts(data).length) tool.el.open = true;
   tool.jobId = data.job_id || (error && error.details && error.details.job_id) || null;
+  // The call that started a job keeps the job's live line (progress, and Save for a protocol) as
+  // its result line; any other call (get_job, ...) says in one line what it came back with.
+  tool.ownsJob = !!(tool.jobId && JOB_TOOLS.has(name));
+  tool.sumText.textContent = summary || "done";
+  tool.sum.hidden = tool.ownsJob && tool.el.classList.contains("state-ok");
+  if (deviceStop || unsafe.length) tool.el.open = true;
   refreshToolJobs(tool.jobId);
   refreshToolWaits();
 }
 
+const JOB_TOOLS = new Set(["execute_command", "run_protocol"]);
+
 function refreshToolJobs(jobId) {
   if (!jobId) return;
   for (const tool of state.chat.tools.values()) {
-    if (tool.jobId !== jobId) continue;
+    if (tool.jobId !== jobId || !tool.ownsJob) continue;
     const job = state.jobs.get(jobId) || (tool.finished && tool.finished.data) || {};
-    const progress = typeof job.progress === "number" ? Math.round(Math.max(0, Math.min(1, job.progress)) * 100) + " %" : "";
-    put(
-      tool.job,
-      h(
-        "p",
-        { class: "tool-job-line" },
-        "Job ",
-        h("code", {}, longText(jobId)),
-        ": ",
-        h("strong", {}, statusWords(job.status)),
-        progress ? " \u00b7 " + progress : "",
-        job.message ? h("span", { class: "muted" }, " \u00b7 ", longText(job.message)) : null,
+    const fraction = typeof job.progress === "number" ? Math.max(0, Math.min(1, job.progress)) : null;
+    const active = isActive(job);
+    const words = [statusWords(job.status)];
+    if (fraction !== null) words.push(Math.round(fraction * 100) + " %");
+    if (job.message) words.push(String(job.message));
+    keepFocus(tool.job, () =>
+      put(
+        tool.job,
+        h("span", { class: "corner", "aria-hidden": "true" }, "\u23bf"),
+        h(
+          "span",
+          { class: "tool-job-line" },
+          h("span", {}, "Job ", h("code", {}, longText(jobId)), ": ", h("strong", {}, longText(words.join(" - ")))),
+          fraction !== null && active ? h("progress", { class: "tool-progress", max: "1", value: String(fraction), "aria-label": "Progress of " + jobId }) : null,
+          tool.entry && tool.entry.name === "run_protocol" ? saveButton({ kind: "protocol", ...job, job_id: jobId }) : null,
+        ),
       ),
-      tool.entry && tool.entry.name === "run_protocol" ? saveButton({ kind: "protocol", ...job, job_id: jobId }) : null,
     );
+    tool.job.hidden = false;
   }
   refreshToolWaits();
+  toLatest();
 }
 
-function findCard(tool) {
+function findCard(tool, claimed) {
   const args = tool.args || {};
   const jobId = tool.jobId;
   for (const card of pendingCards()) {
+    if (claimed.has(card.id)) continue;
     const req = card.req;
     if (jobId && req.job_id === jobId) return card;
     if (req.source !== "web-chat" || tool.finished) continue;
@@ -2742,40 +3382,45 @@ function findCard(tool) {
   return null;
 }
 
+// Which tool call of the conversation in view is waiting for which card: its bullet turns amber,
+// its result line says so and leads to the card, and the card is placed under it.
 function refreshToolWaits() {
+  const claimed = new Set();
   for (const tool of state.chat.tools.values()) {
     const job = tool.jobId ? state.jobs.get(tool.jobId) : null;
     const waiting = job ? job.status === "pending_approval" : !tool.finished;
-    const card = waiting ? findCard(tool) : null;
+    const card = waiting ? findCard(tool, claimed) : null;
+    if (card) claimed.add(card.id);
     if (!card) {
       tool.wait.hidden = true;
       tool.waitFor = null;
+      if (!tool.finished) setToolState(tool, "running", "running\u2026");
       continue;
     }
+    if (!tool.finished) setToolState(tool, "waiting", "waiting for your decision");
     if (tool.waitFor === card.id && !tool.wait.hidden) continue;
     tool.waitFor = card.id;
     tool.wait.hidden = false;
     put(
       tool.wait,
+      h("span", { class: "corner", "aria-hidden": "true" }, "\u23bf"),
       h(
         "button",
         {
-          class: "btn btn-wait",
+          class: "btn-wait",
           type: "button",
           on: {
             click: () => {
               const target = state.cards.get(card.id);
-              if (!target) return;
-              target.el.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-              target.deny.focus({ preventScroll: true });
+              if (target && !target.resolved) focusCard(target);
             },
           },
         },
-        icon("flag"),
-        "Waiting for your approval above - show the request",
+        "Waiting for your approval below - show the request",
       ),
     );
   }
+  placeCards();
 }
 
 function turnFinished(entry) {
@@ -2791,10 +3436,11 @@ function turnFinished(entry) {
     error: "The turn ended with an error.",
   };
   const text = Object.prototype.hasOwnProperty.call(words, stop) ? words[stop] : "The turn ended: " + stop + ".";
-  if (text) c.transcript.append(note(stop === "error" ? "error" : "warning", text));
-  c.transcript.append(h("p", { class: "turn-end", text: "End of the model's turn" + (entry.model ? " (" + entry.model + ")" : "") }));
+  if (text) c.thread.append(note(stop === "error" ? "error" : "warning", text));
+  c.thread.append(h("p", { class: "turn-end", text: "End of the model's turn" + (entry.model ? " (" + entry.model + ")" : "") }));
   const current = c.list.get(c.current);
   if (current) current.busy = false;
+  c.turnsEnded = (c.turnsEnded || 0) + 1;
   setBusy(false);
   renderChatList();
   announce("The model's turn ended" + (text ? ": " + text : "."));
@@ -2813,6 +3459,7 @@ async function sendMessage() {
   const text = attachment ? typed.replace(/\s+$/, "") + "\n\n" + attachment.text : typed;
   if (await postMessage(text)) {
     c.input.value = "";
+    autogrow();
     if (c.attachment === attachment) setAttachment(null);
   }
 }
@@ -2824,12 +3471,19 @@ async function postMessage(text) {
   // Whether a turn is still running is the server's to say (409 chat_busy); this page's idea of it may lag.
   const id = c.current || (await newChat(false));
   if (!id) return false;
+  // A quick turn can end (its turn_finished arrives on the stream) before this request's answer
+  // does; marking the chat busy after that would leave "working" and "Stop the model" up for a
+  // turn that is over.
+  const endedBefore = c.turnsEnded || 0;
   try {
     await api("POST", "/api/chats/" + encodeURIComponent(id) + "/messages", { text });
-    const summary = c.list.get(id);
-    if (summary) summary.busy = true;
-    setBusy(true);
+    if ((c.turnsEnded || 0) === endedBefore) {
+      const summary = c.list.get(id);
+      if (summary) summary.busy = true;
+      setBusy(true);
+    }
     renderChatList();
+    toLatest(true);
     return true;
   } catch (error) {
     c.error.textContent = "Not sent: " + problemText(error);

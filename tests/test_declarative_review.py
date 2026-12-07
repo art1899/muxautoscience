@@ -1039,11 +1039,14 @@ async def test_v_regression_an_answer_to_a_send_does_not_shift_later_replies() -
 
 async def test_v_regression_a_reply_that_does_not_parse_resynchronises_the_line() -> None:
     """An extra line taken for the next answer must not leave the driver one step behind."""
+    # Every two events that must happen in a given order are at least 30 ms apart: timers on
+    # Windows tick every 15.6 ms, and two lines due within one tick arrive together.  'ALARM' has
+    # to arrive after RS was asked (or it is dropped as input nobody asked for) and before 80.0.
     timing = {
-        "RT": [[(0.04, "21.3"), (0.045, "ALARM")], [(0.04, "21.3")]],  # once, an extra line after it
-        "RS": [[(0.02, "80.0")]],
+        "RT": [[(0.04, "21.3"), (0.09, "ALARM")], [(0.12, "21.3")]],  # once, an extra line after it
+        "RS": [[(0.1, "80.0")]],
     }
-    transport = SlowLine(ScriptedEmulator({}), timing, timeout_s=0.3, resync_settle_s=0.05)
+    transport = SlowLine(ScriptedEmulator({}), timing, timeout_s=0.3, resync_settle_s=0.12)
     dev = define(NO_RULES)("dev", transport=transport)
     assert isinstance(dev, DeclarativeDevice)
     await dev.connect()
@@ -1324,7 +1327,10 @@ class Plate(LineEmulator):
 
 
 def namur(
-    script: dict[str, list[list[tuple[float, bytes]]]] | None = None, *, timeout_s: float = 0.2
+    script: dict[str, list[list[tuple[float, bytes]]]] | None = None,
+    *,
+    timeout_s: float = 0.2,
+    settle_s: float = 0.03,
 ) -> tuple[DeclarativeDevice, Wire, Plate]:
     plate = Plate()
     wire = Wire(
@@ -1333,7 +1339,7 @@ def namur(
         timeout_s=timeout_s,
         write_termination=" \r\n",
         read_termination="\r\n",
-        resync_settle_s=0.03,
+        resync_settle_s=settle_s,
         resync_timeout_s=0.5,
     )
     dev = load_driver_file(DEFINITIONS / "namur_hotplate_stirrer.yaml")("dev", transport=wire)
@@ -1351,7 +1357,9 @@ def bench(dev: Device, stop_timeout_s: float = 2.0) -> tuple[Lab, CallContext]:
 @pytest.mark.parametrize("refused", ["STOP_1", "STOP_4"])
 async def test_v2_a_refusal_split_across_the_listen_is_not_a_confirmed_stop(refused: str) -> None:
     """'-8' within the listen after the send, '5' after it: the stop was refused all the same."""
-    dev, wire, _ = namur({refused: [[(0.02, b"-8"), (0.06, b"5\r\n")]]})
+    # The listen is 0.1 s, and each piece is more than one Windows timer tick (15.6 ms) away from
+    # its end: pieces due within the same tick as the end of the listen arrive together with it.
+    dev, wire, _ = namur({refused: [[(0.02, b"-8"), (0.15, b"5\r\n")]]}, settle_s=0.1)
     lab, _ = bench(dev)
     async with lab:
         report = await lab.emergency_stop("test", ctx=CallContext(actor="pat", source="test"))

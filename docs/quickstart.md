@@ -160,30 +160,46 @@ labmux chat
 
 Type a request, for example "warm the heater-shaker to 65 degC". The exchange below is
 illustrative: the lines at the left margin are what labmux prints (recorded from a real session in
-which a scripted stand-in played the model; its name was replaced by the default model's), while
+which a scripted stand-in played the model under the default model's name), while
 the model's tool call and the indented reply are an example - Claude chooses its own steps and
 words.
 
 ```text
-labmux chat - lab "Demo bench" - SIMULATED - no real hardware
-11 device(s); model: claude-opus-5-5
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ labmux chat - lab "Demo bench" - SIMULATED - no real hardware                │
+│ 11 device(s); model: claude-opus-5-5                                         │
+╰──────────────────────────────────────────────────────────────────────────────╯
 Type ! and Enter to stop everything (software stop; it does not replace the hardware emergency stop).
-/help lists the commands. Model text is indented; the left margin is labmux.
+
+! stops everything · /help lists the commands · the left margin is labmux
 > Warm the heater-shaker to 65 degC.
--> execute_command heater_shaker.set_temperature temperature_c=65
-+==============================================================================
-| APPROVAL NEEDED - labmux asks you, the operator. Nothing the model writes can answer this.
-|
-| model:claude-opus-5-5 (via chat) asks to run on SIMULATED devices only:
-|   heater_shaker.set_temperature(temperature_c=65.0 degC)  risk: MODERATE [SIMULATED]
-...
-| To approve, type: yes
-...
-+==============================================================================
+
+● execute_command(heater_shaker.set_temperature temperature_c=65)
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ APPROVAL NEEDED - labmux asks you, the operator. Nothing the model writes    │
+│     can answer this.                                                         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ model:claude-opus-5-5 (via chat) asks to run on SIMULATED devices only:      │
+│   heater_shaker.set_temperature(temperature_c=65.0 degC)  risk: MODERATE     │
+│       [SIMULATED]                                                            │
+│     what:   Set the target temperature and start regulating towards it.      │
+│     why:    moderate risk; hot enough to burn skin (above 60 degC); the      │
+│         plate adapter can scald above 60 degC                                │
+│     limits: temperature_c 30 to 70 degC                                      │
+│ Request apr-846980d0, digest e53a9db0. Unanswered requests are refused.      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ To approve, type: yes                                                        │
+│ Anything else refuses; "no <reason>" refuses with a reason; Ctrl-C refuses.  │
+╰──────────────────────────────────────────────────────────────────────────────╯
 approve? yes
-apr-6afe343e approved by root.
-ok job-7f06c995 succeeded
+apr-846980d0 approved by pat.
+
+● execute_command(heater_shaker.set_temperature temperature_c=65)
+  ⎿ job-0993bcb3 succeeded
+
   The heater-shaker is now holding 65 degC.
+
 > /quit
 ```
 
@@ -193,7 +209,9 @@ What to know while you chat:
   lab stays stopped until you reset it with `/reset` (it asks why it is safe, then for the word
   `reset`).
 * Lines from the model are indented; lines at the left margin come from labmux. An approval box is
-  always labmux's own.
+  always labmux's own. A tool call is a line with a bullet (`●`), its outcome the indented line
+  below it behind `⎿` (`*` and `->` on a terminal without these characters; see
+  [chat.md](chat.md#reading-the-screen)).
 * Ctrl-C interrupts the model's turn - jobs that are already running keep running - and refuses an
   open approval. `/help` lists the other commands (`/status`, `/jobs`, `/stop DEVICE`, ...).
 * `labmux chat -p "What is on the bench?"` runs one request and exits.
@@ -224,8 +242,9 @@ token, so do not paste it anywhere else. The console listens on this computer on
 (127.0.0.1, port 8765 unless `--port` or the `server:` section says otherwise). It shows the
 devices, the jobs, the requests waiting for approval, a stop button for each device and for the
 whole lab, and a chat with the same model as `labmux chat` (the same credentials apply;
-`--no-chat` leaves it out). A request the browser chat makes is approved in the console's approvals
-panel, never in the chat itself. Ctrl-C in the terminal stops serving; if jobs are still active it
+`--no-chat` leaves it out). A request the browser chat makes is approved on an approval card that
+appears in the conversation, under the tool call that waits for it; a message in the chat approves
+nothing. Ctrl-C in the terminal stops serving; if jobs are still active it
 lists them and asks whether to stop all devices.
 
 One process operates a lab at a time. While `labmux serve` runs, `labmux call` and a second

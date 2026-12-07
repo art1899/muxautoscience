@@ -22,15 +22,19 @@ labmux chat
 It reads `./lab.yaml` (or `-c PATH`, or `$LABMUX_CONFIG`), starts the lab, and prints a banner:
 
 ```text
-labmux chat - lab "Demo bench" - SIMULATED - no real hardware
-11 device(s); model: scripted-demo
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ labmux chat - lab "Demo bench" - SIMULATED - no real hardware                │
+│ 11 device(s); model: scripted-demo                                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
 Type ! and Enter to stop everything (software stop; it does not replace the hardware emergency stop).
-/help lists the commands. Model text is indented; the left margin is labmux.
+
+! stops everything · /help lists the commands · the left margin is labmux
 >
 ```
 
-`REAL HARDWARE` takes the place of `SIMULATED - no real hardware` when any device is real. If the
-emergency stop is engaged when the chat starts (it survives restarts), the banner says so:
+The dim line above the first prompt is a reminder of the keys that matter. `REAL HARDWARE` takes
+the place of `SIMULATED - no real hardware` when any device is real (in red on a colour terminal).
+If the emergency stop is engaged when the chat starts (it survives restarts), the banner says so:
 
 ```text
 THE EMERGENCY STOP IS ENGAGED (the operator stopped everything before leaving): nothing that acts will run until /reset.
@@ -49,9 +53,18 @@ EMERGENCY STOP ENGAGED by pat: the operator stopped everything before leaving
 devices:
   liquid_handler: disconnected (not connected: the emergency stop is engaged)
   plate_reader: disconnected (not connected: the emergency stop is engaged)
-  ...
+  heater_shaker: disconnected (not connected: the emergency stop is engaged)
+  centrifuge: disconnected (not connected: the emergency stop is engaged)
+  balance: disconnected (not connected: the emergency stop is engaged)
+  thermocycler: disconnected (not connected: the emergency stop is engaged)
+  plate_sealer: disconnected (not connected: the emergency stop is engaged)
+  hotplate: disconnected (not connected: the emergency stop is engaged)
+  ph_meter: disconnected (not connected: the emergency stop is engaged)
+  titrant_pump: disconnected (not connected: the emergency stop is engaged)
+  incubator: disconnected (not connected: the emergency stop is engaged)
 active jobs: 0
 pending approvals: 0
+
 > /reset
 What connecting does, as each driver declares it:
   balance - its driver declares no effect of connecting (it may still initialise the instrument)
@@ -88,20 +101,44 @@ device by its simulation, and `-p TEXT` runs one request and exits.
 
 ## Reading the screen
 
-Lines at the left margin are labmux's own: the banner, tool calls (`->`), their outcomes, notices,
-and approval prompts. Everything the model writes is indented by two spaces, with terminal control
-characters removed, and long lines are broken and indented again before the terminal would wrap
-them. So model text can never appear at the left margin or draw an approval frame.
+A blank line separates the parts of the conversation: your line, the model's text, each tool call,
+the prompt. Lines at the left margin are labmux's own: the banner, tool calls, notices, and approval
+prompts. Everything the model writes is indented by two spaces, with terminal control characters
+removed, and long lines are broken and indented again before the terminal would wrap them. So model
+text can never appear at the left margin or draw an approval frame. On a colour terminal the
+model's text is lightly formatted: `**bold**` is bold and `` `code` `` coloured (without the marks),
+a heading is bold; lists and tables are shown as written. Without colour, the text is exactly as
+the model wrote it.
 
 A tool call and its outcome:
 
 ```text
--> execute_command centrifuge.close_door
-ok job-a37fb718 succeeded
+● execute_command(centrifuge.close_door)
+  ⎿ job-392c5545 succeeded
 ```
 
-`ok`, `refused` (the lab turned it down) or `failed`, then the job and its status, then the result
-shortened to 100 characters; `/jobs JOB` shows everything. Events the current call did not cause -
+The call is one line at the left margin: a bullet, the tool's name and its arguments in a short
+form. The outcome is on the next line, indented behind a corner mark: for a call that worked, the job
+and its status (or the result, shortened to 100 characters; `/jobs JOB` shows everything); otherwise
+`refused` (the lab turned it down), `failed`, `stopped`, `not run` or `no result` first, in red on a
+colour terminal. There the bullet is grey while the call runs and then takes the outcome's colour:
+green when it worked, red when it was refused or failed, yellow when it was not run or was stopped.
+When something came between a call and its outcome - an approval prompt, a command you typed - the
+call's line is shown again above its outcome. The model's text cannot start a line with the corner
+mark (it is shown as `?`), so an outcome line is always labmux's. `/jobs` marks each job with a
+bullet in the colour of its status.
+
+On a terminal whose character set has no such characters (the chat checks the terminal's encoding),
+the same screen is drawn in plain ASCII:
+
+| Unicode | ASCII | Meaning |
+|---|---|---|
+| `●` | `*` | a tool call; a job in `/jobs` |
+| `⎿` | `->` | the outcome of the tool call above |
+| `╭─╮ │ ├─┤ ╰─╯` | `+-+ \| +-+ +-+` | a frame: the banner, an approval prompt |
+| `·` | `-` | between the parts of the hint above the first prompt |
+
+Events the current call did not cause -
 a job ending in the background, a stop from the console - are printed as one line starting with
 `[lab]`. A line starting with `!!` is an error notice; when an instrument did not confirm its safe
 state it is framed by a row of `!` so that it cannot be missed.
@@ -113,45 +150,59 @@ Lines after `>`, `approve?` and `?` were typed:
 
 ```text
 > Spin the tubes for ten minutes at 2000 x g.
--> execute_command centrifuge.close_door
-ok job-a37fb718 succeeded
--> execute_command centrifuge.spin duration_s=600 rcf_xg=2000 wait_s=0
-+==============================================================================
-| APPROVAL NEEDED - labmux asks you, the operator. Nothing the model writes can answer this.
-|
-| model:scripted-demo (via chat) asks to run on SIMULATED devices only:
-|   centrifuge.spin(duration_s=600.0 s, rcf_xg=2000.0 xg, speed_rpm=<not set>, temperature_c=<not set>, acceleration_pct=<not set>, brake_pct=<not set>)  risk: MODERATE [SIMULATED]
-|     what:   Run the centrifuge and return when the rotor is at rest again.
-|     why:    moderate risk
-|     limits: duration_s above 0 to 5940 s; rcf_xg 10 to 3500 xg; temperature_c -9 to 40 degC; acceleration_pct above 0 to 100 %; brake_pct 0 to 100 %
-|     check:  The rotor is loaded symmetrically (balanced)
-|     check:  Tubes or plates are rated for this force
-|     check:  The lid is closed and nothing is loose in the chamber
-| Request apr-7d1f0232, digest 36971a03. Unanswered requests are refused.
-|
-| Verify each point in person before you answer:
-|   [ ] centrifuge: The rotor is loaded symmetrically (balanced)
-|   [ ] centrifuge: Tubes or plates are rated for this force
-|   [ ] centrifuge: The lid is closed and nothing is loose in the chamber
-|
-| To approve, type: checked   (it means: I have verified every point above)
-| Anything else refuses; "no <reason>" refuses with a reason; Ctrl-C refuses.
-+==============================================================================
+
+● execute_command(centrifuge.close_door)
+  ⎿ job-392c5545 succeeded
+
+● execute_command(centrifuge.spin duration_s=600 rcf_xg=2000 wait_s=0)
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│ APPROVAL NEEDED - labmux asks you, the operator. Nothing the model writes    │
+│     can answer this.                                                         │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ model:scripted-demo (via chat) asks to run on SIMULATED devices only:        │
+│   centrifuge.spin(duration_s=600.0 s, rcf_xg=2000.0 xg, speed_rpm=<not set>, │
+│       temperature_c=<not set>, acceleration_pct=<not set>, brake_pct=<not    │
+│       set>)  risk: MODERATE [SIMULATED]                                      │
+│     what:   Run the centrifuge and return when the rotor is at rest again.   │
+│     why:    moderate risk                                                    │
+│     limits: duration_s above 0 to 5940 s; rcf_xg 10 to 3500 xg;              │
+│         temperature_c -9 to 40 degC; acceleration_pct above 0 to 100 %;      │
+│         brake_pct 0 to 100 %                                                 │
+│     check:  The rotor is loaded symmetrically (balanced)                     │
+│     check:  Tubes or plates are rated for this force                         │
+│     check:  The lid is closed and nothing is loose in the chamber            │
+│ Request apr-467fea11, digest 24543aa2. Unanswered requests are refused.      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Verify each point in person before you answer:                               │
+│   [ ] centrifuge: The rotor is loaded symmetrically (balanced)               │
+│   [ ] centrifuge: Tubes or plates are rated for this force                   │
+│   [ ] centrifuge: The lid is closed and nothing is loose in the chamber      │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ To approve, type: checked   (it means: I have verified every point above)    │
+│ Anything else refuses; "no <reason>" refuses with a reason; Ctrl-C refuses.  │
+╰──────────────────────────────────────────────────────────────────────────────╯
 approve? checked
-apr-7d1f0232 approved by pat.
-ok job-99254065 running
+apr-467fea11 approved by pat.
+
+● execute_command(centrifuge.spin duration_s=600 rcf_xg=2000 wait_s=0)
+  ⎿ job-5994e85f running
+
   The centrifuge is spinning at 2000 x g for ten minutes.
+
 > /jobs
-job-a37fb718 centrifuge.close_door succeeded
-job-99254065 centrifuge.spin running 24%
+● job-392c5545 centrifuge.close_door succeeded
+● job-5994e85f centrifuge.spin running 16%
 (/jobs JOB shows all of one job)
+
 > !
 EMERGENCY STOP - stopping every device now.
-[lab] job-99254065 centrifuge.spin cancelled: emergency stop
+[lab] job-5994e85f centrifuge.spin cancelled: emergency stop
 Accepted the stop: balance, centrifuge, heater_shaker, hotplate, incubator, liquid_handler, ph_meter, plate_reader, plate_sealer, thermocycler, titrant_pump
 Every device accepted the stop. Parts that were moving may still be coming to rest, and what was hot is still hot: read each device's properties (read_properties: speeds, temperatures, outputs) before anyone reaches in - a device's 'state' only says whether a labmux job holds it. The lab stays stopped until a human operator resets it.
-Cancelled jobs: job-99254065
+Cancelled jobs: job-5994e85f
 The emergency stop stays engaged until an operator resets it (/reset). It is a software stop: use the hardware emergency stop if anything still moves.
+
 > /reset
 Releasing the emergency stop lets commands run again. Why is it safe to continue? (one line; an empty line cancels)
 ? test of the stop; nothing is loaded
@@ -159,6 +210,7 @@ Type the word reset to release the emergency stop (anything else cancels).
 ? reset
 [lab] The emergency stop was reset by pat.
 The emergency stop was released by pat.
+
 > /quit
 ```
 
@@ -167,7 +219,8 @@ The emergency stop was released by pat.
 ## Approval prompts
 
 A request at or above the lab's `confirm_at` risk (see [configuration.md](configuration.md)) stops
-in a frame like the one above, written by labmux from the request as the lab validated it. The
+in a frame like the one above, written by labmux from the request as the lab validated it: its
+title, the request, the points to verify in person and how to answer, parted by rules. The
 model's turn waits while the frame is open. What approves depends on the request; anything else
 refuses, an empty line included:
 
@@ -175,19 +228,20 @@ refuses, an empty line included:
 |---|---|
 | risk below `high`, no points to verify | `yes` |
 | risk below `high`, with points to verify in person (`check:` lines) | `checked` |
-| risk `high` | its digest, for example `015ccb63` (shown in the frame) |
+| risk `high` | its digest, for example `41bd36c4` (shown in the frame) |
 
 Case and surrounding blanks do not matter; `y`, `ok` and `approve` do not approve. `no <reason>`
 refuses and records the reason. Ctrl-C refuses. A request nobody answers expires after
 `approval_timeout_s` (300 s by default) and nothing runs. A high-risk frame ends:
 
 ```text
-| Risk HIGH: to approve, type the digest of this request, 015ccb63 (it makes you read the request above).
-| Typing it also says: I have verified every point above.
-| Anything else refuses; "no <reason>" refuses with a reason; Ctrl-C refuses.
-+==============================================================================
-approve? 015ccb63
-apr-19161117 approved by pat.
+├──────────────────────────────────────────────────────────────────────────────┤
+│ Risk HIGH: to approve, type the digest of this request, 41bd36c4 (it makes   │
+│     you read the request above).                                             │
+│ Anything else refuses; "no <reason>" refuses with a reason; Ctrl-C refuses.  │
+╰──────────────────────────────────────────────────────────────────────────────╯
+approve? 41bd36c4
+apr-3f2a4448 approved by pat.
 ```
 
 A line that arrives less than one second after the frame appeared is not taken as the answer (a
@@ -298,15 +352,15 @@ and stops no device, so labmux lists them first and asks once:
 ```text
 > /quit
 1 job(s) are still active:
-  job-cb9f91fa centrifuge.spin running 24%
+  job-9ea0a9c1 centrifuge.spin running 1%
 Leaving closes the lab: these jobs are cancelled and NO DEVICE IS STOPPED.
 Devices that may still be running: centrifuge.
 Stop all devices now? [y/N]
 ? y
-[lab] job-cb9f91fa centrifuge.spin cancelled: emergency stop
+[lab] job-9ea0a9c1 centrifuge.spin cancelled: emergency stop
 Accepted the stop: balance, centrifuge, heater_shaker, hotplate, incubator, liquid_handler, ph_meter, plate_reader, plate_sealer, thermocycler, titrant_pump
 Every device accepted the stop. Parts that were moving may still be coming to rest, and what was hot is still hot: read each device's properties (read_properties: speeds, temperatures, outputs) before anyone reaches in - a device's 'state' only says whether a labmux job holds it. The lab stays stopped until a human operator resets it.
-Cancelled jobs: job-cb9f91fa
+Cancelled jobs: job-9ea0a9c1
 The emergency stop stays engaged until an operator resets it (labmux estop reset, or /reset in the next chat). It is a software stop: use the hardware emergency stop if anything still moves.
 ```
 
@@ -327,9 +381,11 @@ no approval prompts in this mode: a request that needs approval is refused unles
 console is open to answer it. `!` still works when the input is a keyboard. From a scripted model asking to heat the demo heater-shaker to 65 degC:
 
 ```text
--> execute_command heater_shaker.set_temperature temperature_c=65
-refused job-16fa7a5b denied: heater_shaker.set_temperature needs human approval (risk: moderate), but no approval channel is attached (Ask the operator to run the labmux console, to use an interactive chat, or to add a standing approval for this command to the lab's safety policy. Do not retry until then.) waiting_s=0.1
+● execute_command(heater_shaker.set_temperature temperature_c=65)
+  ⎿ refused job-7fcc94af denied: heater_shaker.set_temperature needs human approval (risk: moderate), but no approval channel is attached (Ask the operator to run the labmux console, to use an interactive chat, or to add a standing approval for this command to the lab's safety policy. Do not retry until then.) waiting_s=0.1
+
   It needs approval.
+
 [turn finished: end]
 ```
 
@@ -498,12 +554,16 @@ What the model says is not written to the audit log.
 
 ## The browser chat
 
-The operator console (`labmux serve`) has a chat panel with the same model settings; its layout is
-described in [operator-console.md](operator-console.md#the-chat). It differs from the terminal
-chat in these ways:
+The operator console (`labmux serve`) has a browser chat with the same model settings: the
+conversation in the middle of the console page. Its layout is described in
+[operator-console.md](operator-console.md#the-chat). It differs from the terminal chat in these
+ways:
 
-* **Approvals are never answered in the chat.** A request from the browser chat appears in the
-  console's approvals panel like any other request; the transcript only says that the call waits.
+* **Approvals are answered on the console's card, never by a message.** A request from the browser
+  chat appears as the console's approval card, framed in the conversation under the tool call that
+  waits for it (or in "Waiting for your decision" above the message box, when the page cannot tell
+  which call it belongs to). It is the same card, with the same rules, as for any other request;
+  typing "yes" in the chat approves nothing.
 * The conversation lives in the server, not in the browser tab: a reload shows the same
   transcript, and several tabs can follow one chat.
 * The lab is told that the model asks: actor `model:<model name>`, source `web-chat`. Who started

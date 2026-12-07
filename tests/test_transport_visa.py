@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import math
 import sys
 import threading
 import time
@@ -123,6 +124,51 @@ def instrument_says_late(backend: str, resource: str = GPIB) -> None:
         backdoor.write_raw(b"LATE\n")
     finally:
         backdoor.close()
+
+
+class Talkative:
+    """An instrument that is talking whenever it is listened to.
+
+    Each VISA read finds a message that the instrument sent unasked waiting for it, ``times``
+    reads in all (``math.inf``: it never falls silent).  The talk is driven by the transport's
+    own reads, not by a clock or a thread, so the instrument is talking whenever the transport
+    listens, however slowly the computer runs.
+    """
+
+    def __init__(self, backend: str, monkeypatch: pytest.MonkeyPatch, *, times: float = math.inf) -> None:
+        self.backend = backend
+        self.times = times
+        self.said = 0
+        #: The transport's reads and writes, in order: "talk" (a read that found talk waiting),
+        #: "read" (one that did not) and the bytes of each write.
+        self.log: list[str | bytes] = []
+        #: When each of them began (time.monotonic(), the clock of pyvisa-sim's time limits).
+        self.at: list[float] = []
+        self._saying = False
+        lib = library(backend)
+        self._read_with, self._write_with = lib.read, lib.write
+        monkeypatch.setattr(lib, "read", self._read)
+        monkeypatch.setattr(lib, "write", self._write)
+
+    def _read(self, session: Any, count: int) -> Any:
+        self.at.append(time.monotonic())
+        if self.said < self.times:
+            self.said += 1
+            self._saying = True
+            try:
+                instrument_says_late(self.backend)
+            finally:
+                self._saying = False
+            self.log.append("talk")
+        else:
+            self.log.append("read")
+        return self._read_with(session, count)
+
+    def _write(self, session: Any, data: bytes) -> Any:
+        if not self._saying:
+            self.at.append(time.monotonic())
+            self.log.append(bytes(data))
+        return self._write_with(session, data)
 
 
 @contextlib.asynccontextmanager
@@ -429,31 +475,105 @@ async def test_nothing_is_written_behind_a_blocked_read(sim: str, monkeypatch: p
             await transport.ask("TEMP 60.0", timeout_s=0.05)
         assert "still inside an earlier read" in info.value.message
         blocked.release.set()
+        # This command resynchronises too: it waits for the released read, then for one read that
+        # finds the instrument silent - two VISA reads of 0.05 s, each handed to the worker thread
+        # and back.  The 0.2 s that the settings above leave for that is too little on a slow
+        # computer (it ran out on macOS CI), and what is checked here does not need a tight limit.
+        transport.resync_timeout_s = 5.0
         # The commands that timed out while the session was busy were never sent afterwards.
         assert await transport.ask("TEMP?") == "25.0"
 
 
-async def test_instrument_that_keeps_talking_is_reported(sim: str) -> None:
+async def test_a_late_event_loop_still_says_that_the_session_is_busy(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Found on macOS CI: an event loop that wakes up late handles the session's own time limit and
+    # the caller's, which comes a moment after it, in the same pass, and the caller's won: the
+    # message said that the instrument did not answer.  Here the loop is held up past both.
+    transport = VisaTransport(resource=GPIB, backend=sim, timeout_s=0.5)
+    async with opened(transport):
+        blocked = BlockedReads(library(sim), monkeypatch)
+        with pytest.raises(CommandTimeoutError):
+            await transport.receive(timeout_s=0.05)
+        asyncio.get_running_loop().call_later(0.02, time.sleep, 0.06)
+        with pytest.raises(CommandTimeoutError) as info:
+            await transport.send("TEMP 50.0", timeout_s=0.05)
+        assert "still inside an earlier read" in info.value.message
+        assert "cannot be interrupted" in (info.value.hint or "")
+        blocked.release.set()
+        assert await transport.ask("TEMP?") == "25.0"  # and the command was not sent afterwards
+
+
+async def test_a_late_event_loop_still_says_why_resynchronising_did_not_finish(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same race on the way to the next command: the session gets 90 % of resync_timeout_s for
+    # resynchronising, so that its account comes first.  An event loop held up past both limits
+    # handles them in the same pass, and the base class's then wins: it said that the instrument
+    # keeps sending, and failed the connection, when the session was waiting for a VISA read.
     transport = VisaTransport(
-        resource=GPIB, backend=sim, timeout_s=0.15, resync_settle_s=0.1, resync_timeout_s=0.5
+        resource=GPIB, backend=sim, timeout_s=0.5, resync_settle_s=0.05, resync_timeout_s=0.4
+    )
+    async with opened(transport):
+        blocked = BlockedReads(library(sim), monkeypatch)
+        with pytest.raises(CommandTimeoutError):
+            await transport.receive(timeout_s=0.05)
+        with pytest.raises(CommandTimeoutError):
+            await transport.send("TEMP 50.0", timeout_s=0.05)  # cut short: the next one resynchronises
+        asyncio.get_running_loop().call_later(0.3, time.sleep, 0.2)
+        with pytest.raises(CommandTimeoutError) as info:
+            await transport.send("TEMP 60.0")
+        assert info.value.message.startswith("nothing was sent, because the transport could not be resync")
+        assert (
+            f"resynchronising: the VISA session of {GPIB} is still inside an earlier read"
+            in info.value.message
+        )
+        assert "cannot be interrupted" in (info.value.hint or "")
+        blocked.release.set()
+        transport.resync_timeout_s = 5.0  # see test_nothing_is_written_behind_a_blocked_read
+        assert await transport.ask("TEMP?") == "25.0"  # and nothing was sent afterwards
+
+
+async def test_a_late_event_loop_still_says_that_a_resynchronising_read_did_not_come_back(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As above, with the session no longer busy but its read for silence held up in the library.
+    transport = VisaTransport(
+        resource=GPIB, backend=sim, timeout_s=0.5, resync_settle_s=0.05, resync_timeout_s=0.4
+    )
+    async with opened(transport):
+        with pytest.raises(CommandTimeoutError):
+            await transport.ask("HOLD?", timeout_s=0.05)  # cut short: the next one resynchronises
+        blocked = BlockedReads(library(sim), monkeypatch)
+        asyncio.get_running_loop().call_later(0.3, time.sleep, 0.2)
+        with pytest.raises(CommandTimeoutError) as info:
+            await transport.send("TEMP 60.0")
+        assert info.value.message.startswith("nothing was sent, because the transport could not be resync")
+        assert (
+            f"the read that waits 0.05 s for VISA resource {GPIB} to fall silent has not"
+            in info.value.message
+        )
+        assert "raise resync_timeout_s" in (info.value.hint or "")
+        blocked.release.set()
+        transport.resync_timeout_s = 5.0  # see test_nothing_is_written_behind_a_blocked_read
+        assert await transport.ask("TEMP?") == "25.0"  # and nothing was sent afterwards
+
+
+async def test_instrument_that_keeps_talking_is_reported(sim: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A long quiet window: the transport gives up on the talk when the next quiet read could
+    # outlast its time, and reports a read that has not come back instead if one takes longer than
+    # the quiet window.  Half a second is longer than any read that finds data waiting.
+    transport = VisaTransport(
+        resource=GPIB, backend=sim, timeout_s=0.15, resync_settle_s=0.5, resync_timeout_s=1.0
     )
     async with opened(transport):
         with pytest.raises(CommandTimeoutError):
             await transport.ask("HOLD?", timeout_s=0.03)
-
-        async def chatter() -> None:
-            while True:
-                instrument_says_late(sim)
-                await asyncio.sleep(0.01)
-
-        chatting = asyncio.ensure_future(chatter())
-        try:
+        with monkeypatch.context() as patch:
+            talk = Talkative(sim, patch)
             with pytest.raises(CommunicationError) as info:
                 await transport.ask("*IDN?")
-        finally:
-            chatting.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await chatting
+        assert talk.said > 1
         assert "keeps sending data" in info.value.message
         assert "polled" in (info.value.hint or "")
         assert await transport.ask("*IDN?") == IDN  # quiet again: back in step
@@ -939,32 +1059,49 @@ async def test_a_late_reply_can_still_be_read_by_a_driver_that_waits_for_it(sim:
         assert await transport.ask("*IDN?") == IDN
 
 
-async def test_a_command_is_not_sent_while_the_instrument_keeps_talking(sim: str) -> None:
+async def test_a_command_is_not_sent_while_the_instrument_keeps_talking(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The quiet window is long for the reason given in test_instrument_that_keeps_talking_is_reported.
     transport = VisaTransport(
-        resource=GPIB, backend=sim, timeout_s=0.15, resync_settle_s=0.1, resync_timeout_s=0.5
+        resource=GPIB, backend=sim, timeout_s=0.15, resync_settle_s=0.5, resync_timeout_s=1.0
     )
     async with opened(transport):
         with pytest.raises(CommandTimeoutError):
             await transport.ask("HOLD?", timeout_s=0.03)
-
-        async def chatter() -> None:
-            while True:
-                instrument_says_late(sim)
-                await asyncio.sleep(0.01)
-
-        chatting = asyncio.ensure_future(chatter())
-        try:
+        with monkeypatch.context() as patch:
+            talk = Talkative(sim, patch)
             with pytest.raises(CommunicationError) as info:
                 await transport.send("TEMP 50.0")  # not a question, but a command all the same
-        finally:
-            chatting.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await chatting
+        assert talk.said > 1
         assert not isinstance(info.value, CommandTimeoutError)  # this takes the device out of service
         assert "nothing was sent" in info.value.message
         assert "keeps sending data" in info.value.message
         assert "polled" in (info.value.hint or "")
         assert await transport.ask("TEMP?") == "25.0"  # and indeed it was not
+
+
+async def test_a_command_is_sent_once_the_instrument_has_fallen_silent(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The counterpart of the test above, with the same instrument: it talks to the first five
+    # reads of the resynchronisation and then stops.  The command goes out after a read that found
+    # the instrument silent, and only then.
+    transport = VisaTransport(
+        resource=GPIB, backend=sim, timeout_s=0.15, resync_settle_s=0.1, resync_timeout_s=5.0
+    )
+    async with opened(transport):
+        with pytest.raises(CommandTimeoutError):
+            await transport.ask("HOLD?", timeout_s=0.03)
+        with monkeypatch.context() as patch:
+            talk = Talkative(sim, patch, times=5)
+            await transport.send("TEMP 50.0")
+        assert talk.said == 5
+        # The talk was listened to, then a read found silence, and then the command went out.
+        assert talk.log.count("talk") == 5
+        assert talk.log[-2:] == ["read", b"TEMP 50.0\n"]
+        assert talk.at[-1] - talk.at[-2] >= 0.1  # the read that found silence listened for resync_settle_s
+        assert await transport.ask("TEMP?") == "50.0"
 
 
 async def test_a_dead_session_is_reported_and_the_transport_stays_out_of_step(

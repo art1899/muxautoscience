@@ -263,8 +263,12 @@ def test_a_generated_capability_passes_its_lint_test_and_the_tools(tmp_path: Pat
     assert lint_capability(module.PlasmaEtching, library=STANDARD) == []
     spec = capability_spec(module.PlasmaEtching)
     assert set(spec.commands) == {"start_plasma_etching", "stop_plasma_etching"}
+    # The folder has no configuration file of its own; --confcutdir keeps pytest from reading conftest.py
+    # files in, and listing, the folders above it should one of them hold a pyproject.toml.
+    here = ["--confcutdir", str(tmp_path)]
     done = _run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_plasma_etching.py"], tmp_path
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *here, "test_plasma_etching.py"],
+        tmp_path,
     )
     assert done.returncode == 0, done.stdout + done.stderr
     # The house style, checked with the configuration a driver package gets.

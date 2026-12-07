@@ -1949,6 +1949,9 @@ async def test_stdio_carries_nothing_but_protocol_frames(tmp_path: Path) -> None
     tree = str(Path(labmux.__file__).resolve().parents[1])
     path = os.pathsep.join(p for p in (tree, os.environ.get("PYTHONPATH", "")) if p)
     env = {"PATH": os.environ.get("PATH", ""), "PYTHONUNBUFFERED": "1", "PYTHONPATH": path}
+    # Windows cannot start its network stack, which asyncio needs, without SYSTEMROOT (WinError
+    # 10106); it names the Windows directory and holds no secret.  Elsewhere it is not set.
+    env.update({name: os.environ[name] for name in ("SYSTEMROOT",) if name in os.environ})
     frames: list[dict[str, Any]] = []
     async with await anyio.open_process([sys.executable, str(script)], env=env) as process:
         assert process.stdin is not None and process.stdout is not None and process.stderr is not None

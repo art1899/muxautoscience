@@ -1,0 +1,16 @@
+{
+  "name": "labmux-browser-demo-sdk",
+  "private": true,
+  "description": "Bundles the official Anthropic TypeScript SDK into one browser ES module for the browser demonstration's 'your own API key' way to Claude.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "node bundle.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

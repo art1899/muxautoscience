@@ -1244,8 +1244,9 @@ def _resolve_targets(ref: str) -> list[tuple[str, type]]:
     from labmux.device import Device
     from labmux.registry import load_python_file, resolve_driver
 
-    path_part = ref.rpartition(":")[0] if ref.count(":") and ref.rpartition(":")[0].endswith(".py") else ref
-    if path_part.endswith(".py") and ":" not in ref:
+    # The drive of a Windows path (C:\drivers\x.py) is part of the file's name, not ':Class'.
+    rest = os.path.splitdrive(ref)[1]
+    if rest.endswith(".py") and ":" not in rest:
         path = Path(ref).expanduser()
         if not path.is_file():
             raise ConfigurationError(f"there is no file {path}", hint="Check the path to the driver module.")

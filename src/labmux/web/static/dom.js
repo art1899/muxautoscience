@@ -115,6 +115,12 @@ const ICONS = {
   sim: "M4 5h16v11H4zM9 20h6M12 16v4",
   flag: "M5 21V4M5 4h11l-2 4 2 4H5",
   person: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c0-4 4-6 8-6s8 2 8 6",
+  sidebar: "M4 5h16v14H4zM9.5 5v14",
+  panel: "M4 5h16v14H4zM14.5 5v14",
+  plus: "M12 5v14M5 12h14",
+  "arrow-up": "M12 19V5M6 11l6-6 6 6",
+  "arrow-down": "M12 5v14M6 13l6 6 6-6",
+  square: "M7 7h10v10H7z",
 };
 
 export function icon(name, cls = "") {

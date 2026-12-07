@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -558,10 +562,41 @@ async def test_unreadable_latch_file_fails_safe(tmp_path: object) -> None:
     assert lab.estop.engaged
 
 
-async def test_the_stop_goes_through_when_nothing_can_be_written(tmp_path: object) -> None:
-    """A full disk or a broken audit log must not keep the devices running."""
-    from pathlib import Path
+def refuse_writes_below(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+    """Nothing below ``directory`` can be created, written, replaced or removed, as on a read-only disk."""
+    inside = os.path.normcase(os.path.abspath(directory)) + os.sep
 
+    def refused(*paths: object) -> bool:
+        return any(
+            isinstance(path, (str, os.PathLike))
+            and os.path.normcase(os.path.abspath(path)).startswith(inside)
+            for path in paths
+        )
+
+    def refusing(real: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if refused(*args[:2]):  # the path, and the target of a rename
+                raise OSError(30, "Read-only file system", str(args[0]))
+            return real(*args, **kwargs)
+
+        return call
+
+    real_open = os.open
+
+    def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT) and refused(path):
+            raise OSError(30, "Read-only file system", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_)
+    for name in ("replace", "rename", "truncate", "mkdir", "unlink", "remove"):
+        monkeypatch.setattr(os, name, refusing(getattr(os, name)))
+
+
+async def test_the_stop_goes_through_when_nothing_can_be_written(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full disk or a broken audit log must not keep the devices running."""
     state = Path(str(tmp_path)) / "state"
     lab = make_lab(SafetyPolicy(confirm_at=None), state_dir=state)
     async with lab:
@@ -569,10 +604,15 @@ async def test_the_stop_goes_through_when_nothing_can_be_written(tmp_path: objec
         assert isinstance(hs, ToyHeaterShaker)
         # The state directory turns into something that cannot be written to ...
         # (it exists by now: the lab keeps its lock and its latch file there)
-        import shutil
+        if sys.platform == "win32":
+            # Windows does not remove a file that is open - the lab holds its lock file open -
+            # so there the directory stays and takes no change, as on a read-only disk.
+            refuse_writes_below(monkeypatch, state)
+        else:
+            import shutil
 
-        shutil.rmtree(state)
-        state.write_text("not a directory")
+            shutil.rmtree(state)
+            state.write_text("not a directory")
 
         # ... and so does the audit log.
         def broken(event: str, **fields: object) -> dict[str, object]:

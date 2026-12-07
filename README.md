@@ -14,10 +14,31 @@ action through one on a real instrument. Not for clinical or
 diagnostic use. Read [SAFETY.md](SAFETY.md) before you connect anything that can hurt someone.
 What 0.1 leaves out: [docs/roadmap.md](docs/roadmap.md); changes: [CHANGELOG.md](CHANGELOG.md).
 
+## Try it in your browser
+
+Nothing to install: the simulated demonstration bench, labmux and its operator console run inside one
+web page (labmux's own Python code, under Pyodide), and the console's chat asks Claude to plan and run
+the work through labmux's checks and your approvals. Every instrument is simulated; a reload starts a
+fresh bench.
+
+* **On claude.ai:** <https://claude.ai/artifact/7bCK2LKdQgEztQy4bYKKY2> (public). The chat runs on your
+  own Claude account; the claude.ai viewer is expected to ask you once whether the page may use it. The
+  copy published there is put up by hand from a build of this repository and can lag behind it.
+* **As a website, with your own Anthropic API key:** the same page is built by the GitHub Pages workflow
+  (`.github/workflows/pages.yml`) and will be served at `https://art1899.github.io/muxautoscience/` once
+  GitHub Pages is enabled for this repository, which it is not yet. The key stays in your browser and is
+  sent only to api.anthropic.com.
+
+Not yet tried: Claude answering the page's chat on either way (the page's tests use stand-ins for
+Claude), and the API-key way with a real key.
+[docs/browser-demo.md](docs/browser-demo.md) says what is sent where, what is simulated, how to build
+and test the page, and what has and has not been tried with a real Claude.
+
 ## Open in GitHub Codespaces
 
 Nothing to install on your computer: the repository opens in your browser with labmux installed and
-a simulated demonstration bench running.
+a simulated demonstration bench running. Not yet tried in a real Codespace: the steps follow
+`.devcontainer/`, which was tested locally behind a stand-in for GitHub's proxy.
 
 1. Optional, for the chat with Claude: add your Anthropic API key as a Codespaces secret named
    `ANTHROPIC_API_KEY` (GitHub, Settings, Codespaces, Secrets; give this repository access to it).
@@ -44,12 +65,17 @@ On your own computer, after the installation below:
 by sentence: describe a manual workflow in the chat, read the plan, approve it, see the results, save
 the automation under a name, reopen it and ask for a change.
 
-![The demonstration in the operator console: the chat, the approval card, the readings, the saved automation and its change](docs/img/demo/walkthrough.gif)
+![The demonstration in the operator console with Claude answering: the request in the chat, the plan and its dry run, the approval card, the plate carried over by hand, the readings and the save under a name](docs/img/demo/walkthrough.gif)
 
-This is a recording of that demonstration on the simulated bench, with a scripted stand-in for the
-model, not Claude. The GIF runs 2.5 times faster than [the video](docs/img/demo/walkthrough.mp4)
-(2 min 20 s, captioned); [docs/demo-runbook.md](docs/demo-runbook.md#the-recorded-walkthrough) says
-how it was made.
+This is a recording of that demonstration on the simulated bench. Claude wrote the model's answers
+live, from labmux's own instructions, tools and tool results, but through a bridge made for the
+recording, not through labmux's own client for the Claude API, which has still not been run against
+the live API. The time Claude took to answer is cut out. The GIF shows the first five of the ten
+steps (the request, the plan and its dry run, the approval, the reading, the save) at three times
+the speed; [the video](docs/img/demo/walkthrough.mp4) (5 min 5 s, captioned, no sound) goes on to
+reopen the saved automation and change it.
+[docs/demo-runbook.md](docs/demo-runbook.md#the-recorded-walkthrough) says how it was made and what
+is real.
 
 ## Sixty seconds, no hardware
 

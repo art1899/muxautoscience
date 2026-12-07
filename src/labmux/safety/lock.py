@@ -18,7 +18,7 @@ a lock file left behind by a crash holds nobody up.  The file itself is never
 removed - removing it would let two processes lock two different files of the
 same name.
 
-The Windows branch has not been run.
+The Windows branch runs in the CI's Windows job; it has not been run on a lab computer.
 
 The state directory holds what decides whether the lab may act - the
 emergency-stop latch, the audit log, this lock and, written by the command
@@ -52,8 +52,9 @@ def private_dir(path: str | os.PathLike[str]) -> Path:
     exists, ``path`` or a parent, is not changed (see :func:`exposure`) -
     also one that another process creates in the meantime.  Raises
     :class:`OSError` as ``pathlib.Path.mkdir(parents=True, exist_ok=True)``
-    does: :class:`FileExistsError` if ``path`` exists but is not a
-    directory, :class:`NotADirectoryError` if a parent is not one.
+    does on POSIX: :class:`FileExistsError` if ``path`` exists but is not a
+    directory, :class:`NotADirectoryError` if a parent is not one - the
+    latter on Windows too, which reports it as a path that cannot be found.
     """
     directory = Path(path)
     missing: list[Path] = []
@@ -66,6 +67,11 @@ def private_dir(path: str | os.PathLike[str]) -> Path:
             os.mkdir(created, 0o700)
         except FileExistsError:
             continue  # somebody else's, made in the meantime: left as it is (checked below)
+        except FileNotFoundError:
+            # Windows says "path not found" when a parent is a file; say what is wrong, as POSIX does.
+            if os.path.lexists(created.parent) and not os.path.isdir(created.parent):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(created)) from None
+            raise
         if os.name == "posix":
             os.chmod(created, 0o700)  # the mode itself, not what the umask leaves of it
     if not directory.is_dir():

@@ -1,0 +1,248 @@
+/* What the browser demonstration adds to labmux's console page: the start overlay and the footer.
+ * It uses the console's own colours (app.css) so that it looks like part of the page. */
+
+.page-boot {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: var(--page, var(--bg));
+}
+
+.page-boot[hidden] {
+  display: none;
+}
+
+.page-boot-box {
+  max-width: 36rem;
+  width: 100%;
+  padding: 1.5rem 1.75rem;
+  background: var(--surface);
+  border: 1px solid var(--line, var(--border));
+  border-radius: var(--radius);
+}
+
+.page-boot-box h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1.3rem;
+}
+
+.page-boot-steps {
+  margin: 0 0 1rem;
+  padding-left: 1.4rem;
+}
+
+.page-boot-steps li {
+  color: var(--muted);
+  margin: 0.2rem 0;
+}
+
+.page-boot-steps li[data-state="active"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.page-boot-steps li[data-state="active"]::after {
+  content: " ...";
+}
+
+.page-boot-steps li[data-state="done"] {
+  color: var(--ok);
+}
+
+.page-boot-steps li[data-state="done"]::after {
+  content: " - done";
+}
+
+.page-boot-steps li[data-state="failed"] {
+  color: var(--danger-text);
+  font-weight: 600;
+}
+
+.page-boot-steps li[data-state="failed"]::after {
+  content: " - failed";
+}
+
+.page-boot-error {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+}
+
+.page-boot-error[hidden] {
+  display: none;
+}
+
+.page-honesty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+/* Stays in view at the bottom of the window: one small line, under everything else. */
+.page-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.5rem;
+  align-items: center;
+  justify-content: space-between;
+  margin: 1.5rem 0 0;
+  padding: 0.4rem 1rem;
+  border-top: 1px solid var(--line, var(--border));
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.page-footer p {
+  margin: 0;
+}
+
+.page-footer select {
+  font: inherit;
+  margin-left: 0.4rem;
+}
+
+.page-claude-status[data-busy="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.page-boot-progress {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.page-boot-progress:not(:empty)::before {
+  content: "- ";
+}
+
+.page-boot-slow {
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.9rem;
+  color: var(--text);
+  border: 1px solid var(--line, var(--border));
+  border-radius: var(--radius);
+  font-size: 0.9rem;
+}
+
+.page-boot-slow[hidden] {
+  display: none;
+}
+
+/* The list of software in the page: closed until asked for, scrolls inside itself. */
+.page-notices {
+  flex-basis: 100%;
+}
+
+.page-notices summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.page-notices pre {
+  max-height: 40vh;
+  overflow: auto;
+  margin: 0.4rem 0 0.2rem;
+  white-space: pre-wrap;
+  font-size: 0.75rem;
+}
+
+/* The footer's note inside a Claude viewer, and the button for the API key (web build). */
+.page-claude-note[hidden],
+.page-key-button[hidden] {
+  display: none;
+}
+
+.page-footer .page-key-button {
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 0.75rem;
+}
+
+/* The dialog for the visitor's own Anthropic API key (web build): the console's dialog look. */
+.page-key-dialog {
+  width: min(34rem, calc(100vw - 32px));
+  border: 1px solid var(--line-strong, var(--line));
+  border-radius: var(--radius-l, var(--radius));
+  padding: 20px 22px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-lift, none);
+}
+
+.page-key-dialog::backdrop {
+  background: var(--scrim, rgb(0 0 0 / 30%));
+}
+
+.page-key-dialog h2 {
+  margin: 0 0 10px;
+  font-size: 1.15rem;
+}
+
+.page-key-facts {
+  margin: 0 0 12px;
+  padding-left: 1.2rem;
+  font-size: 0.9rem;
+}
+
+.page-key-facts li {
+  margin: 0.25rem 0;
+}
+
+.page-key-state,
+.page-key-hint {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.page-key-field {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 10px;
+  font-weight: 600;
+}
+
+.page-key-field input {
+  width: 100%;
+  box-sizing: border-box;
+  font-weight: 400;
+}
+
+.page-key-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+}
+
+.page-key-error {
+  margin: 0 0 10px;
+  padding: 0.5rem 0.75rem;
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-s, var(--radius));
+}
+
+.page-key-error[hidden] {
+  display: none;
+}
+
+.page-key-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}

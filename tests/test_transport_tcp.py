@@ -76,11 +76,13 @@ class Instrument:
 
     ``behave`` runs once per connection.  ``writers`` holds the server side of
     every connection made so far, so that a test can make the instrument speak
-    or hang up at an exact point.
+    or hang up at an exact point.  ``receive_buffer`` fixes the size of the
+    operating system's receive buffer of every connection (see :data:`SMALL_BUFFER`).
     """
 
-    def __init__(self, behave: Behaviour = echo) -> None:
+    def __init__(self, behave: Behaviour = echo, *, receive_buffer: int | None = None) -> None:
         self._behave = behave
+        self._receive_buffer = receive_buffer
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self.writers: list[asyncio.StreamWriter] = []
@@ -91,7 +93,15 @@ class Instrument:
         return len(self.writers)
 
     async def start(self, port: int = 0) -> None:
-        self._server = await asyncio.start_server(self._serve, "127.0.0.1", port)
+        if self._receive_buffer is None:
+            self._server = await asyncio.start_server(self._serve, "127.0.0.1", port)
+        else:
+            # Set before listening: a connection takes the size over, and offers the window it
+            # allows, when it is accepted.
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self._receive_buffer)
+            listener.bind(("127.0.0.1", port))
+            self._server = await asyncio.start_server(self._serve, sock=listener)
         self.port = self._server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
@@ -167,15 +177,52 @@ async def never_connects(*args: object, **kwargs: object) -> Any:
     await asyncio.Event().wait()
 
 
+#: A buffer size for tests that need a write the instrument does not take to wait (see
+#: :func:`fill_the_line`).  Unless a program sets the sizes, Windows grows the send buffer and the
+#: receive window as far as the data needs; a size that is set stays, and so does what the
+#: operating system holds for a peer that reads nothing.
+SMALL_BUFFER = 64 * 1024
+
+
+async def fill_the_line(writer: asyncio.StreamWriter) -> int:
+    """Write zeros past labmux until the operating system takes no more; return how many were written.
+
+    Afterwards asyncio itself holds bytes that wait to be sent, so whatever labmux writes next
+    waits in asyncio's buffer, behind them, for an instrument that does not read - the case the
+    tests that use this are about.  How much the operating system takes before that differs:
+    Linux and macOS take about the two buffer sizes.  Windows takes the whole of any one send
+    while what it holds is still below its send buffer size, however large the send (16 MiB at
+    once, also with SO_SNDBUF set), and only a later send waits.  So write until a write waits.
+    """
+    chunk = bytes(1024 * 1024)
+    written = 0
+    async with asyncio.timeout(10):
+        while True:
+            writer.write(chunk)
+            written += len(chunk)
+            await asyncio.sleep(0.05)  # time for the event loop to hand the bytes over
+            waiting = writer.transport.get_write_buffer_size()
+            if waiting:
+                await asyncio.sleep(0.05)
+                if writer.transport.get_write_buffer_size() >= waiting:  # and they stay waiting
+                    return written
+            assert written < 256 * 1024 * 1024, "the operating system takes everything"
+
+
 def spy_on_open_connection(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, *, send_buffer: int | None = None
 ) -> list[tuple[asyncio.StreamReader, asyncio.StreamWriter]]:
-    """Let connections be made as usual, and collect asyncio's side of each for inspection."""
+    """Let connections be made as usual, and collect asyncio's side of each for inspection.
+
+    ``send_buffer`` fixes the size of the operating system's send buffer of each connection.
+    """
     made: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
     real = asyncio.open_connection
 
     async def spy(*args: Any, **kwargs: Any) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         streams = await real(*args, **kwargs)
+        if send_buffer is not None:
+            streams[1].get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_buffer)
         made.append(streams)
         return streams
 
@@ -587,26 +634,62 @@ async def test_the_instrument_hanging_up_while_the_next_command_waits_for_silenc
         assert bytes(received) == b"SLOW?\n"
 
 
-async def test_a_connection_reset_is_reported_with_its_cause() -> None:
-    async def behave(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await reader.readline()
-        # Linger time zero: closing sends a reset, as a peer that crashed or was power-cycled does.
-        linger = struct.pack("HH" if os.name == "nt" else "ii", 1, 0)
-        writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
-        writer.transport.abort()
+class Crashing:
+    """An instrument that takes one line and then resets the connection, as one that crashed does.
 
-    async with Instrument(behave) as instrument, connected(instrument, timeout_s=30) as transport:
-        async with asyncio.timeout(5):
-            with pytest.raises(CommunicationError) as info:
-                await transport.ask("VOLT?")
-        assert not isinstance(info.value, CommandTimeoutError)
-        assert "was lost: ConnectionResetError" in info.value.message
-        assert isinstance(info.value.__cause__, ConnectionResetError)
-        assert "reconnect" in (info.value.hint or "")
-        with pytest.raises(CommunicationError, match="was lost"):
-            await transport.send("OUTP ON")
-        with pytest.raises(CommunicationError, match="was lost"):
-            await transport.receive()
+    A plain socket served by a thread, closed with a linger time of zero: that sends a reset and
+    nothing else, on every system.  (asyncio's abort() does the same on Linux and macOS, but on
+    Windows its event loop shuts the connection down in good order before it closes the socket,
+    so the instrument seems to hang up politely and the reset comes after the end of the stream.)
+    """
+
+    def __init__(self) -> None:
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener.settimeout(10)
+        self.port = self._listener.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, name="crashing instrument", daemon=True)
+
+    def _serve(self) -> None:
+        with contextlib.suppress(OSError):  # nobody came, or the test ended first
+            connection, _ = self._listener.accept()
+            with connection:
+                connection.settimeout(10)
+                received = b""
+                while not received.endswith(b"\n") and (chunk := connection.recv(1024)):
+                    received += chunk
+                linger = struct.pack("HH" if os.name == "nt" else "ii", 1, 0)
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+
+    def __enter__(self) -> Self:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        with contextlib.suppress(OSError):
+            self._listener.shutdown(socket.SHUT_RDWR)  # ends a wait in accept() at once, where it does
+        self._listener.close()
+        self._thread.join(10)
+
+
+async def test_a_connection_reset_is_reported_with_its_cause() -> None:
+    with Crashing() as instrument:
+        transport = TcpTransport(host="127.0.0.1", port=instrument.port, timeout_s=30)
+        await transport.open()
+        try:
+            async with asyncio.timeout(5):
+                with pytest.raises(CommunicationError) as info:
+                    await transport.ask("VOLT?")
+            assert not isinstance(info.value, CommandTimeoutError)
+            assert "was lost: ConnectionResetError" in info.value.message
+            assert isinstance(info.value.__cause__, ConnectionResetError)
+            assert "reconnect" in (info.value.hint or "")
+            with pytest.raises(CommunicationError, match="was lost"):
+                await transport.send("OUTP ON")
+            with pytest.raises(CommunicationError, match="was lost"):
+                await transport.receive()
+        finally:
+            async with asyncio.timeout(5):  # as connected() does
+                await transport.close()
 
 
 async def test_a_connection_that_the_network_stack_gave_up_on_is_not_mistaken_for_a_slow_reply(
@@ -665,14 +748,18 @@ async def test_closing_wakes_a_read_that_is_waiting() -> None:
 async def test_closing_ends_a_write_that_is_waiting_and_says_that_the_connection_was_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    made = spy_on_open_connection(monkeypatch)
-    async with Instrument(deaf) as instrument:
+    made = spy_on_open_connection(monkeypatch, send_buffer=SMALL_BUFFER)
+    async with Instrument(deaf, receive_buffer=SMALL_BUFFER) as instrument:
         transport = TcpTransport(host="127.0.0.1", port=instrument.port, timeout_s=0.1)
         await transport.open()
+        line = made[0][1]
+        await fill_the_line(line)
+        waiting = line.transport.get_write_buffer_size()
         data = bytes(16 * 1024 * 1024)
         writing = asyncio.create_task(transport.write(data, timeout_s=30))
-        # More than the instrument takes: the rest waits to be sent, and the write waits with it.
-        await eventually(lambda: made[0][1].transport.get_write_buffer_size() > 0)
+        # The instrument takes nothing more: the bytes wait to be sent, and the write waits with them.
+        await eventually(lambda: line.transport.get_write_buffer_size() > waiting)
+        assert not writing.done()
         async with asyncio.timeout(5):
             await transport.close()
             # Not a return as if the command had gone out: what still waited went with the connection.
@@ -817,6 +904,11 @@ async def test_opening_is_reference_counted_and_the_last_close_hangs_up() -> Non
             await transport.ask("c")
 
 
+def accepts_connections(task: asyncio.Task[Any]) -> bool:
+    """Whether ``task`` is the proactor event loop's wait for a listening socket's next connection."""
+    return getattr(task.get_coro(), "__qualname__", None) == "IocpProactor.accept.<locals>.accept_coro"
+
+
 async def test_open_and_close_leave_no_task_behind() -> None:
     async with Instrument(echo) as instrument:
         before = asyncio.all_tasks()
@@ -830,7 +922,17 @@ async def test_open_and_close_leave_no_task_behind() -> None:
         with pytest.raises(CommunicationError):
             await transport.ask("anyone?")
         await transport.close()
-        await eventually(lambda: asyncio.all_tasks() == before)
+
+        def left_behind() -> set[asyncio.Task[Any]]:
+            # One that was there before may end meanwhile.  Not counted: the task in which Windows'
+            # event loop waits for the instrument's next connection, made anew for every connection
+            # it accepts.  That is the instrument's; labmux only ever connects, it never accepts.
+            return {task for task in asyncio.all_tasks() - before if not accepts_connections(task)}
+
+        try:
+            await eventually(lambda: not left_behind())
+        except TimeoutError:
+            pytest.fail(f"tasks left behind: {left_behind()}")
 
 
 async def test_a_transport_dropped_while_open_gives_up_its_connection() -> None:
@@ -926,19 +1028,27 @@ async def test_unread_input_is_bounded_and_none_of_it_is_lost() -> None:
         assert hashlib.sha256(data).hexdigest() == expected.hexdigest()
 
 
-async def test_a_write_the_instrument_does_not_take_times_out_and_does_not_hold_up_close() -> None:
-    async with Instrument(deaf) as instrument:
+async def test_a_write_the_instrument_does_not_take_times_out_and_does_not_hold_up_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made = spy_on_open_connection(monkeypatch, send_buffer=SMALL_BUFFER)
+    async with Instrument(deaf, receive_buffer=SMALL_BUFFER) as instrument:
         transport = TcpTransport(host="127.0.0.1", port=instrument.port, timeout_s=0.05)
         await transport.open()
+        await fill_the_line(made[0][1])
         with pytest.raises(CommandTimeoutError) as info:
-            await transport.write(bytes(16 * 1024 * 1024))
+            async with asyncio.timeout(5):  # a write that is not timed out would wait for ever
+                await transport.write(bytes(16 * 1024 * 1024))
         assert "write: no response within 0.05 s" in info.value.message
         async with asyncio.timeout(5):  # the bytes that never left must not keep the close waiting
             await transport.close()
         assert not transport.is_open
 
 
-async def test_a_cancelled_close_still_drops_the_connection_and_what_was_not_sent() -> None:
+async def test_a_cancelled_close_still_drops_the_connection_and_what_was_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    made = spy_on_open_connection(monkeypatch, send_buffer=SMALL_BUFFER)
     listen = asyncio.Event()
     received = 0
     ended = asyncio.Event()
@@ -953,11 +1063,13 @@ async def test_a_cancelled_close_still_drops_the_connection_and_what_was_not_sen
             ended.set()
 
     data = bytes(16 * 1024 * 1024)
-    async with Instrument(behave) as instrument:
+    async with Instrument(behave, receive_buffer=SMALL_BUFFER) as instrument:
         transport = TcpTransport(host="127.0.0.1", port=instrument.port)
         await transport.open()
+        before = await fill_the_line(made[0][1])
         with pytest.raises(CommandTimeoutError):
-            await transport.write(data, timeout_s=0.05)
+            async with asyncio.timeout(5):  # a write that is not timed out would wait for ever
+                await transport.write(data, timeout_s=0.05)
         closing = asyncio.create_task(transport.close())
         await asyncio.sleep(0.02)  # close is waiting for the unsent bytes to leave
         closing.cancel()
@@ -967,7 +1079,9 @@ async def test_a_cancelled_close_still_drops_the_connection_and_what_was_not_sen
         listen.set()
         async with asyncio.timeout(5):
             await ended.wait()
-        assert received < len(data)  # the rest was dropped with the connection, not sent later
+        # What the operating system had taken may still arrive; labmux's bytes waited behind it in
+        # asyncio's buffer, and were dropped with the connection, not sent later.
+        assert received <= before
 
 
 # -- settings ---------------------------------------------------------------

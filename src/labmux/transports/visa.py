@@ -46,7 +46,7 @@ import queue
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from labmux.errors import (
@@ -285,6 +285,10 @@ class _Session:
         self.closed = False
         #: Why the session is unusable, once a VISA call reported the connection gone.
         self.failure: str | None = None
+        #: Why the operation in progress gave up, when the base class's time limit came at the same
+        #: moment as the session's own and won (see ``_settle`` and ``resync``); the transport
+        #: reports this instead.
+        self.busy: CommandTimeoutError | None = None
         self._calls: queue.SimpleQueue[_Call | None] = queue.SimpleQueue()
         #: The call handed to the worker and not yet returned by it.
         self._current: _Call | None = None
@@ -494,16 +498,35 @@ class _Session:
         call = self._current
         if call is None:
             return
+        limit = deadline - _HEADROOM_S
         try:
-            async with asyncio.timeout_at(deadline - _HEADROOM_S):
+            async with asyncio.timeout_at(limit):
                 await call.done.wait()
         except TimeoutError:
-            raise CommandTimeoutError(
-                f"{what}: the VISA session of {self.name} is still inside an earlier {call.label} "
-                "that was cancelled or timed out",
-                hint=_BUSY_HINT,
-            ) from None
+            raise self._still_busy(what, call) from None
+        except asyncio.CancelledError:
+            if not call.done.is_set() and self.loop.time() >= limit:
+                # This wait's own limit had run out as well.  An event loop that wakes up late (on
+                # a busy computer) handles both limits in the same pass, and then the caller's own
+                # wins: it would say that the instrument did not answer, when it was this session
+                # that was still busy.  The transport reports this instead (see VisaTransport._guard).
+                self.busy = self._still_busy(what, call)
+            raise
         self._check(what)
+
+    def _slow_read(self, what: str, quiet_s: float) -> CommandTimeoutError:
+        return CommandTimeoutError(
+            f"{what}: the read that waits {quiet_s:g} s for VISA resource {self.name} to fall "
+            "silent has not come back yet",
+            hint=_SLOW_HINT,
+        )
+
+    def _still_busy(self, what: str, call: _Call) -> CommandTimeoutError:
+        return CommandTimeoutError(
+            f"{what}: the VISA session of {self.name} is still inside an earlier {call.label} "
+            "that was cancelled or timed out",
+            hint=_BUSY_HINT,
+        )
 
     def _is_timeout(self, exc: BaseException) -> bool:
         pyvisa = _pyvisa()
@@ -817,11 +840,14 @@ class _Session:
                 async with asyncio.timeout_at(deadline):
                     more = await self._read_once(_CHUNK_SIZE, None, quiet_s, what, quiet=True)
             except TimeoutError:
-                raise CommandTimeoutError(
-                    f"{what}: the read that waits {quiet_s:g} s for VISA resource {self.name} to fall "
-                    "silent has not come back yet",
-                    hint=_SLOW_HINT,
-                ) from None
+                raise self._slow_read(what, quiet_s) from None
+            except asyncio.CancelledError:
+                if self.loop.time() >= deadline:
+                    # This wait's own limit had run out as well, and a late event loop let the base
+                    # class's limit win (as in _settle).  The transport reports this instead (see
+                    # VisaTransport._late_resync_account).
+                    self.busy = self._slow_read(what, quiet_s)
+                raise
             except CommunicationError as exc:
                 if self.failure is not None or self.closed:
                     raise
@@ -1032,6 +1058,28 @@ class VisaTransport(StreamTransport):
             )
         return session.loop.time() + limit
 
+    async def _guard(
+        self,
+        operation: Callable[[], Awaitable[Any]],
+        timeout_s: float | None,
+        what: str,
+        *,
+        writing: bool = False,
+    ) -> Any:
+        # The base class reports an operation that ran out of time as one the instrument did not
+        # answer.  When the session was still busy with an earlier call instead, say that.
+        session = self._session
+        if session is not None:
+            session.busy = None
+        try:
+            return await super()._guard(operation, timeout_s, what, writing=writing)
+        except CommandTimeoutError:
+            busy = session.busy if session is not None else None
+            if session is None or busy is None:
+                raise
+            session.busy = None
+            raise busy from None
+
     async def _write(self, data: bytes) -> None:
         session = self._live("write")
         given: object = data  # a driver may pass anything, whatever the annotation says
@@ -1073,7 +1121,18 @@ class VisaTransport(StreamTransport):
         # not empty the instrument's output queue - and calls this before the next write.  Returning
         # tells it that the instrument is back in step, so everything else has to raise.
         session = self._live("resynchronising")
+        session.busy = None
         await session.resync(self.resync_settle_s, _RESYNC_SHARE * self.resync_timeout_s)
+
+    def _late_resync_account(self) -> CommunicationError | None:
+        # The session's share of resync_timeout_s ran out as well (see _Session.resync): its account
+        # of why - a VISA call that has not come back - is the true one, not that the instrument
+        # keeps sending.
+        session = self._session
+        busy = session.busy if session is not None else None
+        if session is not None:
+            session.busy = None
+        return busy
 
     def describe(self) -> dict[str, Any]:
         return {

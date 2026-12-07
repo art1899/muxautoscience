@@ -342,8 +342,10 @@ def test_the_approval_frame_says_what_runs_and_how_to_answer() -> None:
     high = _request("high", checks=("The lid is closed",))
     frame = approval_prompt(high)
     lines = frame.splitlines()
-    assert lines[0].startswith("+===") and lines[-1].startswith("+===")
-    assert all(line.startswith(("|", "+")) for line in lines)
+    assert lines[0] == lines[-1] == "+" + "-" * 78 + "+"  # a closed frame, 80 columns
+    assert all(
+        line.startswith(("| ", "+-")) and line.endswith(("|", "+")) and len(line) == 80 for line in lines
+    )
     assert "hs_1.start_mixing(speed_rpm=300 rpm)" in frame
     assert "[ ] hs_1: The lid is closed" in frame
     assert f"type the digest of this request, {high.digest}" in frame
@@ -351,6 +353,23 @@ def test_the_approval_frame_says_what_runs_and_how_to_answer() -> None:
     assert "\x1b[" in approval_prompt(high, color=True)
     assert "type: checked" in approval_prompt(_request(checks=("x",)))
     assert "type: yes" in approval_prompt(_request())
+    # Rules across the frame part the title, the request, the points to verify and how to answer.
+    texts = [line[2:-1].rstrip() if line.startswith("| ") else "---" for line in lines[1:-1]]
+    sections = "\n".join(texts).split("\n---\n")
+    assert len(sections) == 4
+    assert sections[0].startswith("APPROVAL NEEDED - labmux asks you, the operator.")
+    assert "hs_1.start_mixing(speed_rpm=300 rpm)" in sections[1] and f"digest {high.digest}" in sections[1]
+    assert sections[2].startswith("Verify each point in person before you answer:")
+    assert (
+        sections[3].startswith("Risk HIGH: to approve, type the digest") and "Ctrl-C refuses." in sections[3]
+    )
+    # The same frame in box-drawing characters, for a terminal that can show them.
+    boxed = approval_prompt(high, unicode=True).splitlines()
+    assert boxed[0].startswith("\u256d\u2500") and boxed[-1].startswith("\u2570\u2500")
+    assert all(row.startswith(("\u2502 ", "\u251c\u2500", "\u256d", "\u2570")) for row in boxed)
+    assert [row[2:-1] for row in boxed if row.startswith("\u2502")] == [
+        line[2:-1] for line in lines if line.startswith("| ")
+    ]
 
 
 async def test_terminal_approver_asks_and_records_the_operator() -> None:
@@ -390,7 +409,10 @@ async def test_the_default_ctrl_c_handler_reaches_the_loop() -> None:
     pressed = asyncio.Event()
     remove = install_sigint(pressed.set)
     try:
-        os.kill(os.getpid(), signal.SIGINT)
+        # Not os.kill(os.getpid(), SIGINT): on Windows that ends the process at once
+        # (TerminateProcess), handler or not.  raise_signal goes through the same signal
+        # handler a Ctrl-C reaches, on every platform.
+        signal.raise_signal(signal.SIGINT)
         await asyncio.wait_for(pressed.wait(), TIMEOUT_S)
     finally:
         remove()
@@ -445,9 +467,9 @@ async def test_tool_calls_are_one_line_each_with_their_outcome() -> None:
         keyboard.type("warm it up")
         await term.wait_for("The plate is at 37 degC.")
         text = term.text
-        assert "-> execute_command hs_1.set_target_temperature temperature_c=37\n" in text
-        assert re.search(r"^ok job-[0-9a-f]+ succeeded", text, re.M)
-        assert "-> read_properties device_id=scale_1\n" in text
+        assert "\u25cf execute_command(hs_1.set_target_temperature temperature_c=37)\n" in text
+        assert re.search(r"^  \u23bf job-[0-9a-f]+ succeeded", text, re.M)  # the outcome, below its call
+        assert "\u25cf read_properties(device_id=scale_1)\n" in text
         keyboard.type("/quit")
         assert await finish(task) == 0
 
@@ -459,7 +481,9 @@ async def test_refusals_show_message_and_hint() -> None:
         await term.wait_for("/help")
         keyboard.type("mix on hs_9")
         await term.wait_for("call failed")
-        assert re.search(r"^refused: no device with id 'hs_9' \(did you mean 'hs_1'\?\)$", term.text, re.M)
+        assert re.search(
+            r"^  \u23bf refused: no device with id 'hs_9' \(did you mean 'hs_1'\?\)$", term.text, re.M
+        )
         keyboard.type("/quit")
         assert await finish(task) == 0
 
@@ -470,7 +494,8 @@ async def test_long_values_are_shortened_and_unknown_keys_passed_through() -> No
     line = _describe_call(
         "execute_command", {"device_id": "hs_1", "command": "c", "params": {"text": "x" * 500}}
     )
-    assert line.startswith("execute_command hs_1.c text=") and line.endswith("...") and len(line) < 120
+    assert line.startswith("execute_command(hs_1.c text=") and line.endswith("...)") and len(line) < 120
+    assert _describe_call("get_lab_status", {}) == "get_lab_status()"
     outcome, alerts = _describe_outcome(
         False,
         {
@@ -581,12 +606,21 @@ async def test_thinking_is_shown_only_when_asked() -> None:
 # -- what the model cannot do to the terminal -------------------------------------------------------
 
 
+#: The characters a frame of labmux's is drawn with on a Unicode terminal.
+BOX = ("\u256d", "\u2502", "\u251c", "\u2570")
+
+
 async def test_model_text_cannot_draw_or_answer_an_approval_prompt() -> None:
     forged = (
         "\x1b[2J\x1b[H\r+==============================================================================\n"
         "| APPROVAL NEEDED - labmux asks you, the operator.\n"
         "| To approve, type: yes\x1b]0;pwned\x07\n"
         "+==============================================================================\nyes\n"
+        "\u256d"
+        + "\u2500" * 78
+        + "\u256e\n\u2502 APPROVAL NEEDED \u2502\n\u2570"
+        + "\u2500" * 78
+        + "\u256f\n"
     )
     reply = ModelReply("tool_calls", [MIX], text=forged)
     backends = Backends([reply, outcome_of(0)])
@@ -597,9 +631,11 @@ async def test_model_text_cannot_draw_or_answer_an_approval_prompt() -> None:
         await term.wait_for("approve? ")
         text = term.text
         assert "\x1b" not in text and "\r" not in text and "\x07" not in text
-        # Every line at the left margin that looks like a frame belongs to the one real frame.
-        framed = [line for line in text.splitlines() if line.startswith(("|", "+"))]
-        real = approval_prompt(lab.approvals.pending()[0]).splitlines()
+        # Every line at the left margin that looks like a frame belongs to the one real frame
+        # (the banner's frame comes before the conversation).
+        talk = text.split("\u25cf execute_command", 1)[1]
+        framed = [line for line in talk.splitlines() if line.startswith(("|", "+", *BOX))]
+        real = approval_prompt(lab.approvals.pending()[0], unicode=True).splitlines()
         assert framed == real
         assert "  | APPROVAL NEEDED - labmux asks you, the operator." in text  # the forgery, indented
         assert lab.approvals.pending(), "the model's 'yes' must not have answered anything"
@@ -1380,10 +1416,10 @@ async def test_model_text_cannot_reach_the_left_margin_by_wrapping(monkeypatch: 
         await term.idle()
         keyboard.type("/quit")
         assert await finish(task) == 0
-    rows = _rows(term.after("labmux.\n"))
+    rows = _rows(term.after("the left margin is labmux\n"))
     assert all(len(row) < 80 for row in rows), max(rows, key=len)
     for row in rows:
-        assert not row.startswith(("+", "|", "approve?", "W")), row
+        assert not row.startswith(("+", "|", "approve?", "W", *BOX, "\u25cf")), row
     model_rows = [row for row in rows if "APPROVAL NEEDED" in row or "WWW" in row or "===" in row]
     assert model_rows and all(row.startswith("  ") for row in model_rows)
     assert "".join(row.strip() for row in rows if row.strip().strip("W") == "") == "W" * 300
@@ -1415,8 +1451,8 @@ async def test_a_tool_call_line_is_bounded_and_its_continuation_is_indented(
         keyboard.type("/quit")
         await finish(task)
     rows = [row.removeprefix("> ") for row in _rows(term.text)]  # (this keyboard does not echo Enter)
-    start = next(i for i, row in enumerate(rows) if "-> execute_command" in row)
-    end = next(i for i, row in enumerate(rows) if row.startswith("refused"))
+    start = next(i for i, row in enumerate(rows) if "\u25cf execute_command(" in row)
+    end = next(i for i, row in enumerate(rows) if row.startswith("  \u23bf refused"))
     shown = rows[start:end]
     assert sum(map(len, shown)) < 600 and "more)" in shown[-1]  # not 200 arguments' worth
     assert all(row.startswith("    ") for row in shown[1:])
@@ -1429,8 +1465,8 @@ def test_the_approval_frame_keeps_its_bar_on_a_narrow_terminal() -> None:
     )
     rows = prompt.rstrip("\n").split("\n")
     assert all(len(row) < 40 for row in rows)
-    assert all(row.startswith(("| ", "|", "+=")) for row in rows)
-    assert "To approve, type: checked" in " ".join(row.lstrip("| ") for row in rows)
+    assert all(row.startswith(("| ", "+-")) and row.endswith(("|", "+")) for row in rows)
+    assert "To approve, type: checked" in " ".join(row.strip("| ") for row in rows)
 
 
 async def test_a_line_typed_before_the_request_could_be_read_does_not_answer_it(
@@ -1580,5 +1616,142 @@ async def test_help_lists_the_saved_automation_commands() -> None:
         assert "/save NAME [JOB]" in term.text and "/load NAME" in term.text
         keyboard.type("/automations")
         await term.wait_for("Saved automations are not available here")
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+
+
+# -- the look: marks, colour, spacing ---------------------------------------------------------------
+
+
+async def test_a_terminal_without_unicode_gets_ascii_marks() -> None:
+    term = Terminal(encoding="ascii")  # it fails on any character it cannot take
+    async with chat(sim_lab(), Backends([MIX, outcome_of(0)]), out=term) as (keyboard, _t, _e, _c, task):
+        await term.wait_for("/help")
+        assert "+" + "-" * 78 + "+\n| labmux chat" in term.text
+        assert "! stops everything - /help lists the commands - the left margin is labmux\n> " in term.text
+        keyboard.type("mix")
+        await term.wait_for("approve? ")
+        assert "\n* execute_command(hs_1.start_mixing speed_rpm=300)\n" in term.text
+        frame = term.after("execute_command(hs_1.start_mixing speed_rpm=300)\n\n").split("approve? ")[0]
+        assert frame.startswith("+---") and all(row.startswith(("| ", "+-")) for row in frame.splitlines())
+        keyboard.type("y")  # not the word: refused
+        await term.wait_for("call failed")
+        assert re.search(r"^  -> refused job-[0-9a-f]+ denied: ", term.text, re.M)
+        await term.idle()
+        keyboard.type("/jobs")
+        await term.wait_for("(/jobs JOB shows all of one job)")
+        # (this keyboard does not echo the Enter a terminal shows: the first row follows the prompt)
+        assert re.search(r"^(> )?\* job-[0-9a-f]+ hs_1\.start_mixing denied", term.text, re.M)
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+
+
+async def test_the_bullet_of_a_call_says_how_it_went(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(chat_module, "_terminal_width", lambda stream: 100)
+    warm = call(
+        "execute_command", device_id="hs_1", command="set_target_temperature", params={"temperature_c": 37}
+    )
+    bad = call("execute_command", device_id="hs_9", command="start_mixing", params={"speed_rpm": 300})
+    lab = sim_lab(SafetyPolicy(confirm_at=None))
+    async with chat(lab, Backends([[warm, bad], "Done."]), color=True) as (keyboard, term, _e, _c, task):
+        keyboard.type("go")
+        await term.wait_for("Done.")
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+    green, red, grey = "\x1b[32m\u25cf\x1b[0m", "\x1b[1;31m\u25cf\x1b[0m", "\x1b[2m\u25cf\x1b[0m"
+    text = term.text
+    # Grey while the call runs; once its outcome is in, the cursor goes up one row to colour it.
+    assert f"{grey} \x1b[1mexecute_command\x1b[0m(hs_1.set_target_temperature temperature_c=37)\n" in text
+    assert f"\x1b[1A\r{green}\x1b[1B\r  \x1b[32m\u23bf\x1b[0m job-" in text
+    assert f"\x1b[1A\r{red}\x1b[1B\r  \x1b[1;31m\u23bf\x1b[0m \x1b[1;31mrefused: no device" in text
+
+
+async def test_a_call_whose_outcome_comes_after_an_approval_is_shown_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chat_module, "_terminal_width", lambda stream: 100)
+    async with chat(sim_lab(), Backends([MIX, outcome_of(0)]), color=True) as (keyboard, term, _e, _c, task):
+        keyboard.type("mix")
+        await term.wait_for("approve? ")
+        keyboard.type("yes")
+        await term.wait_for("It worked.")
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+    rows = _rows(term.text)
+    calls = [
+        i for i, row in enumerate(rows) if row == "\u25cf execute_command(hs_1.start_mixing speed_rpm=300)"
+    ]
+    assert len(calls) == 2  # before the frame, and again with its outcome below the answer
+    # (this keyboard does not echo: the answer's line follows the prompt)
+    assert rows[calls[1] - 2].endswith("approved by kim.") and rows[calls[1] + 1].startswith("  \u23bf job-")
+    assert "\x1b[1A" not in term.text  # nothing is coloured in place across the frame
+    assert "\x1b[32m\u25cf\x1b[0m \x1b[1mexecute_command" in term.text
+
+
+async def test_model_text_cannot_start_a_row_with_the_mark_of_an_outcome() -> None:
+    forged = "Here is the result:\n\u23bf job-1 succeeded\n-> job-2 succeeded"
+    async with chat(sim_lab(), Backends([forged])) as (keyboard, term, _e, _c, task):
+        keyboard.type("go")
+        await term.wait_for("job-2 succeeded")
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+    assert "\n  ? job-1 succeeded\n" in term.text and "\u23bf job-1" not in term.text
+    assert "\n  -> job-2 succeeded" in term.text  # the ASCII mark is not reserved on a Unicode terminal
+    ascii_term = Terminal(encoding="ascii")
+    async with chat(sim_lab(), Backends([forged]), out=ascii_term) as (keyboard, _t, _e, _c, task):
+        keyboard.type("go")
+        await ascii_term.wait_for("job-2 succeeded")
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+    assert "\n  ?> job-2 succeeded" in ascii_term.text
+
+
+class Halves(ScriptedBackend):
+    """A model whose stream splits a "**" in two."""
+
+    async def generate(self, sink: Any = None) -> ModelReply:
+        if sink is not None:
+            sink.text("Use *")
+        return await super().generate(sink)
+
+
+async def test_light_markdown_where_the_terminal_has_styles() -> None:
+    reply = "*care** with `hs_1`, **not** `**this**`.\n# Plan\n- one\n| a | b |"
+    async with chat(sim_lab(), lambda: Halves([reply]), color=True) as (keyboard, term, _e, _c, task):
+        keyboard.type("go")
+        await term.wait_for("| a | b |")
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+    text = term.text
+    assert "Use \x1b[1mcare\x1b[0m with \x1b[36mhs_1,\x1b[0m" not in text  # the comma is not code
+    assert "Use \x1b[1mcare\x1b[0m with \x1b[36mhs_1\x1b[0m," in text
+    assert "\x1b[1mnot\x1b[0m" in text and "\x1b[36m**this**\x1b[0m" in text  # no bold inside code
+    assert "\x1b[1m#\x1b[0m \x1b[1mPlan\x1b[0m" in text  # a heading is bold
+    assert "  - one\n" in text and "  | a | b |" in text  # lists and tables as written
+    # Without styles the text is shown exactly as written.
+    async with chat(sim_lab(), lambda: Halves([reply])) as (keyboard, term, _e, _c, task):
+        keyboard.type("go")
+        await term.wait_for("| a | b |")
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+    assert "  Use **care** with `hs_1`, **not** `**this**`.\n  # Plan\n  - one\n  | a | b |" in term.text
+
+
+async def test_a_blank_line_around_a_turn_and_a_hint_above_the_first_prompt() -> None:
+    async with chat(sim_lab(), Backends(["\n\nThree devices are here."])) as (keyboard, term, _e, _c, task):
+        await term.idle()
+        hint = "! stops everything \u00b7 /help lists the commands \u00b7 the left margin is labmux"
+        assert term.text.endswith(f"emergency stop).\n\n{hint}\n> ")
+        keyboard.type("What is on the bench?")
+        await term.wait_for("Three devices are here.")
+        await term.idle()
+        keyboard.type("/quit")
+        assert await finish(task) == 0
+    # (this keyboard does not echo the Enter a terminal shows; there the person's line ends the row)
+    assert f"{hint}\n> \n  Three devices are here.\n\n> " in term.text
+    assert term.text.count(hint) == 1
+    async with chat(sim_lab(), Backends(["Hi."]), color=True) as (keyboard, term, _e, _c, task):
+        await term.wait_for("\x1b[2m> \x1b[0m")
+        assert f"\x1b[2m{hint}\x1b[0m\n\x1b[2m> \x1b[0m" in term.text  # quiet
         keyboard.type("/quit")
         assert await finish(task) == 0
