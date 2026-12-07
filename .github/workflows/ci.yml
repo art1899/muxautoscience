@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/**"]  # the diagnostic branch only: main's copy says [main]
   pull_request:
 
 permissions:
