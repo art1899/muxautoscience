@@ -666,7 +666,9 @@ async def test_serve_with_mcp_on_a_free_port(demo: Path) -> None:
         # A watchdog that passes a whole log excerpt as the reason still stops the lab.
         code, printed, _ = await arun("estop", "engage", "\u00e9" * 70_000)
         assert code == 0 and "accepted the stop" in printed, printed
-        records = [json.loads(line) for line in (state / "audit.jsonl").read_text().splitlines()]
+        # The log is UTF-8 on every platform; read_text() alone would use the locale's code page on Windows.
+        audit = (state / "audit.jsonl").read_text(encoding="utf-8")
+        records = [json.loads(line) for line in audit.splitlines()]
         engaged = [r for r in records if r["event"] == "estop.engaged"]
         assert len(engaged) == 2 and engaged[-1]["reason"].startswith("\u00e9" * 100)
     assert not (state / "console.json").exists()

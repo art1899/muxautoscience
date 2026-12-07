@@ -370,11 +370,32 @@ def test_g5_private_dir_fails_as_mkdir_does(tmp_path: Path) -> None:
     with pytest.raises(NotADirectoryError):
         private_dir(tmp_path / "file" / "below")
     link = tmp_path / "link"
-    link.symlink_to(tmp_path / "existing_target")  # dangling
+    # Windows has links to files and links to directories, and fixes which one a link is when it is made;
+    # a dangling link is made as one to a file unless asked otherwise, and Windows will not open a directory
+    # through a link to a file. POSIX ignores target_is_directory.
+    link.symlink_to(tmp_path / "existing_target", target_is_directory=True)  # dangling
     with pytest.raises(FileExistsError):
         private_dir(link)
     (tmp_path / "existing_target").mkdir()
     assert private_dir(link) == link  # a link to a directory is that directory
+
+
+def test_g5_a_parent_that_is_a_file_is_named_as_such_where_mkdir_says_path_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows' mkdir below a file says "the system cannot find the path specified".
+    (tmp_path / "file").write_text("x")
+    real_mkdir = os.mkdir
+
+    def windows_mkdir(path: Any, mode: int = 0o777) -> None:
+        if not os.path.isdir(os.path.dirname(path)):
+            raise FileNotFoundError(2, "The system cannot find the path specified", str(path))
+        real_mkdir(path, mode)
+
+    monkeypatch.setattr(os, "mkdir", windows_mkdir)
+    with pytest.raises(NotADirectoryError) as raised:
+        private_dir(tmp_path / "file" / "below")
+    assert raised.value.filename == str(tmp_path / "file" / "below")
 
 
 # ----------------------------------------------------------------------

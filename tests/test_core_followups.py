@@ -397,11 +397,22 @@ def test_f9_a_file_that_is_not_utf8(tmp_path: Path) -> None:
     assert "UTF-8" in (raised.value.hint or "")
 
 
-@pytest.mark.parametrize("what", ["missing", "directory", "loop", "no-home"])
+@pytest.mark.parametrize(
+    "what", ["missing", "directory", "directory-as-windows-says", "unreadable", "loop", "no-home"]
+)
 def test_f9_files_that_cannot_be_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str) -> None:
     path = tmp_path / "lab.yaml"
-    if what == "directory":
+    if what.startswith("directory"):
         path = tmp_path
+    if what in ("directory-as-windows-says", "unreadable"):
+        # Windows refuses to open a directory with "access denied", as for a file one may not read.
+        if what == "unreadable":
+            path.write_text("labmux: 1\n")
+
+        def denied(self: Path, *args: Any, **kwargs: Any) -> str:
+            raise PermissionError(13, "Permission denied", str(self))
+
+        monkeypatch.setattr(Path, "read_text", denied)
     elif what == "loop":
         (tmp_path / "a.yaml").symlink_to(tmp_path / "b.yaml")
         (tmp_path / "b.yaml").symlink_to(tmp_path / "a.yaml")
@@ -417,8 +428,10 @@ def test_f9_files_that_cannot_be_read(tmp_path: Path, monkeypatch: pytest.Monkey
     assert raised.value.hint
     if what == "missing":
         assert "labmux init" in raised.value.hint
-    if what == "directory":
+    if what.startswith("directory"):
         assert "not its directory" in raised.value.hint
+    if what == "unreadable":
+        assert "can read it" in raised.value.hint
 
 
 # ----------------------------------------------------------------------
