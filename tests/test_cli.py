@@ -1171,7 +1171,10 @@ def child_env(**extra: str) -> dict[str, str]:
     """
     tree = str(Path(labmux.__file__).resolve().parents[1])
     path = os.pathsep.join(p for p in (tree, os.environ.get("PYTHONPATH", "")) if p)
-    return {"PATH": os.environ.get("PATH", ""), "PYTHONUNBUFFERED": "1", "PYTHONPATH": path, **extra}
+    # Windows cannot start its network stack, which asyncio needs, without SYSTEMROOT (WinError
+    # 10106); it names the Windows directory and holds no secret.  Elsewhere it is not set.
+    system = {name: os.environ[name] for name in ("SYSTEMROOT",) if name in os.environ}
+    return {"PATH": os.environ.get("PATH", ""), "PYTHONUNBUFFERED": "1", "PYTHONPATH": path} | system | extra
 
 
 def test_a_child_process_imports_the_labmux_under_test(here: Path) -> None:

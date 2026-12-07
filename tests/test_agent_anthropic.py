@@ -16,6 +16,7 @@ import json
 import os
 import socket
 import sys
+import threading
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,14 +77,36 @@ def no_ambient_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         if name.startswith(AMBIENT):
             monkeypatch.delenv(name)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    # Windows finds the home directory through USERPROFILE (HOME is not looked at), and the
+    # SDK keeps its sign-in profiles under APPDATA there.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "home" / "AppData" / "Roaming"))
 
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    def refuse(self: socket.socket, address: object) -> None:
+    # Windows has no native socket pair: socket.socketpair() makes one by connecting two
+    # sockets over 127.0.0.1, and every asyncio event loop makes such a pair when it starts.
+    # That connection stays inside the process, so it is let through, in the thread that
+    # makes the pair and only while it does; every other connection is refused.
+    real_connect = socket.socket.connect
+    real_socketpair = socket.socketpair
+    pairing = threading.local()
+
+    def refuse(self: socket.socket, address: Any) -> None:
+        if getattr(pairing, "active", False):
+            return real_connect(self, address)
         raise AssertionError(f"a test tried to open a network connection to {address!r}")
 
+    def socketpair(*args: Any, **kwargs: Any) -> tuple[socket.socket, socket.socket]:
+        pairing.active = True
+        try:
+            return real_socketpair(*args, **kwargs)
+        finally:
+            pairing.active = False
+
     monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket, "socketpair", socketpair)
 
 
 @pytest.fixture

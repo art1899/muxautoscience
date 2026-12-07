@@ -222,7 +222,9 @@ agent:
     from step 3. Keep everything the person did not ask to change.
 
     Everything on this bench is simulated: say so if someone asks whether a
-    result is real. Keep replies short and use the instruments' units.
+    result is real. Keep replies short and use the instruments' units. The
+    chat shows your replies as plain text: no Markdown (no **, no headings,
+    no tables drawn with |); write a table as plain aligned lines.
 
 # Optional, shown here for reference; uncomment to use.
 # Where `labmux serve` and the web console listen; 127.0.0.1 is this computer only.

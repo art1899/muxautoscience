@@ -433,6 +433,26 @@ async def test_nothing_is_written_behind_a_blocked_read(sim: str, monkeypatch: p
         assert await transport.ask("TEMP?") == "25.0"
 
 
+async def test_a_late_event_loop_still_says_that_the_session_is_busy(
+    sim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Found on macOS CI: an event loop that wakes up late handles the session's own time limit and
+    # the caller's, which comes a moment after it, in the same pass, and the caller's won: the
+    # message said that the instrument did not answer.  Here the loop is held up past both.
+    transport = VisaTransport(resource=GPIB, backend=sim, timeout_s=0.5)
+    async with opened(transport):
+        blocked = BlockedReads(library(sim), monkeypatch)
+        with pytest.raises(CommandTimeoutError):
+            await transport.receive(timeout_s=0.05)
+        asyncio.get_running_loop().call_later(0.02, time.sleep, 0.06)
+        with pytest.raises(CommandTimeoutError) as info:
+            await transport.send("TEMP 50.0", timeout_s=0.05)
+        assert "still inside an earlier read" in info.value.message
+        assert "cannot be interrupted" in (info.value.hint or "")
+        blocked.release.set()
+        assert await transport.ask("TEMP?") == "25.0"  # and the command was not sent afterwards
+
+
 async def test_instrument_that_keeps_talking_is_reported(sim: str) -> None:
     transport = VisaTransport(
         resource=GPIB, backend=sim, timeout_s=0.15, resync_settle_s=0.1, resync_timeout_s=0.5

@@ -1,0 +1,146 @@
+# TEMPORARY: a diagnostic run of the test suite on Windows and macOS, kept only until the
+# "test (windows-latest, 3.13)" and "test (macos-latest, 3.13)" jobs of ci.yml are green.
+# It runs on pushes to branches named ci/** (and when started by hand from the Actions tab),
+# never on main or on pull requests.
+# To remove it: delete this file (.github/workflows/ci-debug.yml) in the same pull request that
+# makes those jobs green.  Nothing else refers to it.
+#
+# Each run leaves its evidence even when the test process dies without a word: python -X
+# faulthandler prints the stack of a crash, -v prints every test's name before the test runs
+# (so the last name in the log is the test that was running), pytest's own faulthandler_timeout
+# prints every thread's stack when one test takes longer than two minutes, and the whole output
+# is also written to files that are uploaded as an artifact whatever the outcome.  On Windows
+# the suite is split into four separate pytest runs, so that one run that dies does not hide
+# what the others would have shown.
+
+name: CI debug (temporary)
+
+on:
+  push:
+    branches: ["ci/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The same options for every run; e2e tests are not matched by the file patterns below and the
+  # browser tests are deselected anyway without -m e2e.
+  PYTEST_DEBUG_OPTIONS: >-
+    -v -rA --maxfail=1000 --durations=30
+    -o faulthandler_timeout=120
+    -p no:cacheprovider
+
+jobs:
+  windows:
+    name: debug (windows-latest, 3.13)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e '.[dev]'
+      - name: Record the environment
+        run: |
+          mkdir -p ci-debug
+          { python -VV; python -c "import platform, sys; print(platform.platform(), sys.getfilesystemencoding(), sys.stdout.encoding)"; python -m pip freeze; } 2>&1 | tee ci-debug/environment.txt
+
+      - name: Tests a-c (agent, audit, automations, capabilities, chat, cli, config, ..., core)
+        id: part1
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          python -X faulthandler -m pytest tests/test_[a-c]*.py $PYTEST_DEBUG_OPTIONS \
+            --junitxml=ci-debug/junit-part1.xml 2>&1 | tee ci-debug/pytest-part1.log
+
+      - name: Tests d-h (declarative, demo lab, device, docs, drivers, final, hardening)
+        id: part2
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          python -X faulthandler -m pytest tests/test_[d-h]*.py $PYTEST_DEBUG_OPTIONS \
+            --junitxml=ci-debug/junit-part2.xml 2>&1 | tee ci-debug/pytest-part2.log
+
+      - name: Tests i-s (lab, mcp server, protocol, safeguards, scaffold, schema, simulators)
+        id: part3
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          python -X faulthandler -m pytest tests/test_[i-s]*.py $PYTEST_DEBUG_OPTIONS \
+            --junitxml=ci-debug/junit-part3.xml 2>&1 | tee ci-debug/pytest-part3.log
+
+      - name: Tests t-z (tools, transports, verify, web)
+        id: part4
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          python -X faulthandler -m pytest tests/test_[t-z]*.py $PYTEST_DEBUG_OPTIONS \
+            --junitxml=ci-debug/junit-part4.xml 2>&1 | tee ci-debug/pytest-part4.log
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-debug-windows-3.13
+          path: ci-debug/
+          if-no-files-found: warn
+
+      - name: Fail if any part failed
+        if: always()
+        env:
+          OUTCOMES: >-
+            ${{ steps.part1.outcome }} ${{ steps.part2.outcome }}
+            ${{ steps.part3.outcome }} ${{ steps.part4.outcome }}
+        run: |
+          echo "outcomes of the four parts: $OUTCOMES"
+          for outcome in $OUTCOMES; do
+            [ "$outcome" = success ] || exit 1
+          done
+
+  macos:
+    name: debug (macos-latest, 3.13)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e '.[dev]'
+      - name: Record the environment
+        run: |
+          mkdir -p ci-debug
+          { python -VV; python -c "import platform, sys; print(platform.platform(), sys.getfilesystemencoding(), sys.stdout.encoding)"; python -m pip freeze; } 2>&1 | tee ci-debug/environment.txt
+
+      - name: Tests
+        timeout-minutes: 60
+        run: |
+          set -o pipefail
+          python -X faulthandler -m pytest tests $PYTEST_DEBUG_OPTIONS \
+            --junitxml=ci-debug/junit.xml 2>&1 | tee ci-debug/pytest.log
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-debug-macos-3.13
+          path: ci-debug/
+          if-no-files-found: warn

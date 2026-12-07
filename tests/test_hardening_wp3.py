@@ -859,7 +859,20 @@ def test_a_writer_that_was_built_before_another_wrote_starts_from_the_others_hea
     assert check.ok and check.records == 3, check
 
 
-@pytest.mark.parametrize("what", ["removed", "cut", "replaced"])
+#: Windows does not let another program remove or rename a file that is open, and the log keeps its file open.
+OPEN_FILES_CANNOT_BE_REMOVED = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows refuses to remove or rename a file another handle holds open"
+)
+
+
+@pytest.mark.parametrize(
+    "what",
+    [
+        pytest.param("removed", marks=OPEN_FILES_CANNOT_BE_REMOVED),
+        "cut",
+        pytest.param("replaced", marks=OPEN_FILES_CANNOT_BE_REMOVED),
+    ],
+)
 def test_a_log_that_was_removed_or_cut_is_continued_with_a_note(tmp_path: Path, what: str) -> None:
     path = tmp_path / "audit.jsonl"
     log = AuditLog(path)
@@ -976,8 +989,15 @@ def test_whatever_goes_wrong_the_file_holds_exactly_the_records_that_were_report
                 gone = {json.loads(line)["event"] for line in lines[keep:]}
                 written = [event for event in written if event not in gone]
         elif action == "remove":
-            path.unlink(missing_ok=True)
-            written = []
+            try:
+                path.unlink(missing_ok=True)
+            except PermissionError:
+                # Windows: the log holds its file open, and an open file cannot be removed;
+                # the attempt changes nothing.  Elsewhere this is a failure of the test.
+                if sys.platform != "win32":
+                    raise
+            else:
+                written = []
         elif action == "restart":
             log.close()
             log = AuditLog(path, fsync=seed % 2 == 0, anchor_path=anchors, anchor_every=7)
@@ -1295,9 +1315,30 @@ def test_a_latch_file_that_would_block_or_never_end_means_engaged(tmp_path: Path
     else:
         path.write_bytes(b'{"engaged": false}' + b" " * 1_000_000)
     # In a process of its own, so that a read that never ends fails this test, not the suite.
-    probe = (
-        "import resource, sys; resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30)); "
-        "from labmux.safety.estop import EmergencyStop as E; e = E(sys.argv[1]); print(e.engaged, e.reason)"
+    probe = textwrap.dedent(
+        """
+        import os, resource, sys, threading, time
+
+        LIMIT = 1 << 30
+        try:
+            resource.setrlimit(resource.RLIMIT_AS, (LIMIT, LIMIT))
+        except ValueError:
+            pass  # macOS refuses an address-space limit; the watch below does the job there
+
+        def watch():
+            # Peak memory in use: ru_maxrss counts bytes on macOS, kilobytes elsewhere.
+            unit = 1 if sys.platform == "darwin" else 1024
+            while resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit < LIMIT:
+                time.sleep(0.01)
+            print("the probe took more than 1 GiB of memory", file=sys.stderr, flush=True)
+            os._exit(3)
+
+        threading.Thread(target=watch, daemon=True).start()
+        from labmux.safety.estop import EmergencyStop as E
+
+        e = E(sys.argv[1])
+        print(e.engaged, e.reason)
+        """
     )
     try:  # with a memory limit: before the fix, reading /dev/zero took all there was
         done = subprocess.run(

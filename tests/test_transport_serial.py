@@ -143,6 +143,11 @@ class Instrument:
     async def drain(self) -> None:
         while self._out and not self.gone:
             await asyncio.sleep(0.001)
+            # Try again from here too, rather than only when the event loop reports that the master
+            # takes more.  On macOS that report can fail to come: opening the port throws away the
+            # input that waits on the slave side, and a write that was waiting for room then never
+            # hears that there is room, so the instrument would fall silent for good.
+            self._flush()
 
     def hang_up(self) -> None:
         """The instrument goes away: what the port sees when a USB adapter is unplugged."""

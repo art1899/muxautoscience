@@ -581,7 +581,14 @@ def test_the_sdist_ships_what_the_tests_need() -> None:
 
 
 def _pytest(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run pytest in a child process with this repository's configuration, on ``tmp_path``."""
+    """Run pytest in a child process with this repository's configuration, on ``tmp_path``.
+
+    The configuration file lives outside ``tmp_path``, so pytest would otherwise treat every folder
+    above ``tmp_path`` (the system's temporary folder included) as part of the run: it imports any
+    conftest.py there and lists those folders while collecting (pytest before 8.2.1 stops with an error
+    on a folder it may not read, such as the root-only /tmp/snap-private-tmp on GitHub's runners).
+    ``--confcutdir`` keeps the run inside ``tmp_path``.
+    """
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
     return subprocess.run(
         [
@@ -591,6 +598,8 @@ def _pytest(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
             "-c",
             str(ROOT / "pyproject.toml"),
             "--rootdir",
+            str(tmp_path),
+            "--confcutdir",
             str(tmp_path),
             "-p",
             "no:cacheprovider",

@@ -390,7 +390,10 @@ async def test_the_default_ctrl_c_handler_reaches_the_loop() -> None:
     pressed = asyncio.Event()
     remove = install_sigint(pressed.set)
     try:
-        os.kill(os.getpid(), signal.SIGINT)
+        # Not os.kill(os.getpid(), SIGINT): on Windows that ends the process at once
+        # (TerminateProcess), handler or not.  raise_signal goes through the same signal
+        # handler a Ctrl-C reaches, on every platform.
+        signal.raise_signal(signal.SIGINT)
         await asyncio.wait_for(pressed.wait(), TIMEOUT_S)
     finally:
         remove()

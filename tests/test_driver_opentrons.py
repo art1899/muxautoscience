@@ -19,6 +19,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -683,10 +684,21 @@ async def test_upload_reads_only_plain_files_inside_the_protocols_directory(
 ) -> None:
     outside = tmp_path / "secret.py"
     outside.write_text("print('not for the robot')")
-    os.symlink(outside, protocols / "link.py")
+    refused = [("missing.py", "no protocol file")]
+    try:
+        os.symlink(outside, protocols / "link.py")
+    except OSError:
+        # On Windows only an account with the privilege to make symbolic links (or with
+        # developer mode on) can make one; elsewhere a failure here is a failure of the test.
+        if sys.platform != "win32":
+            raise
+    else:
+        refused.append(("link.py", "symbolic link"))
     (protocols / "sub").mkdir()
     (protocols / "sub" / "inner.py").write_text("x = 1")
-    os.mkfifo(protocols / "pipe.py")
+    if hasattr(os, "mkfifo"):  # Windows has no named pipes in the file system
+        os.mkfifo(protocols / "pipe.py")
+        refused.append(("pipe.py", "plain file"))
     device, _ = await connected_robot(protocols, upload=())
     for name in (
         "../secret.py",
@@ -699,11 +711,7 @@ async def test_upload_reads_only_plain_files_inside_the_protocols_directory(
     ):
         with pytest.raises(InvalidParametersError):
             await device.invoke("upload_protocol", {"file_name": name})
-    for name, text in (
-        ("link.py", "symbolic link"),
-        ("missing.py", "no protocol file"),
-        ("pipe.py", "plain file"),
-    ):
+    for name, text in refused:
         with pytest.raises(InvalidParametersError, match=text):
             await device.invoke("upload_protocol", {"file_name": name})
     assert not any(r.path == "/protocols" and r.method == "POST" for r in requests_of(device))
