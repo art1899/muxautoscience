@@ -65,7 +65,7 @@ class ReverseProxy:
         assert self._server is not None
         self._server.close()
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(self._server.wait_closed(), 2.0)
+            await asyncio.wait_for(self._server.wait_closed(), 10.0)
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         upstream_writer: asyncio.StreamWriter | None = None

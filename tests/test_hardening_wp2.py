@@ -181,8 +181,8 @@ async def test_the_emergency_stop_is_checked_again_for_an_escalated_safe_command
         queued = await lab.submit("reader_1", "measure", {"wavelength_nm": 250})
         await settle()
         lab.estop.engage("someone pressed the button", "pat")  # the latch alone, no cancellation
-        await queued.wait(2)
-        await busy.wait(2)
+        await queued.wait(10)
+        await busy.wait(10)
         assert queued.state is JobState.FAILED
         assert queued.error is not None and queued.error["code"] == "emergency_stop_active"
         assert "measure 250 nm" not in reader.log
@@ -212,7 +212,7 @@ async def test_an_escalated_safe_command_counts_against_the_rate_limit() -> None
 async def test_an_escalated_safe_command_takes_the_device_to_itself() -> None:
     lab, reader = reader_lab(SafetyPolicy(confirm_at="never", busy_wait_s=0.05))
     async with lab:
-        shaking = await lab.submit("reader_1", "shake", {"duration_s": 0.3})
+        shaking = await lab.submit("reader_1", "shake", {"duration_s": 60})  # cancelled below
         await settle()
         alongside = await lab.execute("reader_1", "measure", {"wavelength_nm": 450})
         assert alongside.state is JobState.SUCCEEDED  # a reading runs beside the action
@@ -536,7 +536,7 @@ async def test_the_console_cannot_record_a_decision_that_is_not_a_bool() -> None
         assert job.state is JobState.PENDING_APPROVAL  # nothing was recorded; it is still open
         assert [request.id for request in lab.approvals.pending()] == [pending.id]
         lab.approvals.resolve(pending.id, approved=False, approver="kim")
-        await job.wait(1)
+        await job.wait(10)
         assert job.state is JobState.DENIED
         assert hs.speed == 0.0  # type: ignore[attr-defined]
 
@@ -619,7 +619,7 @@ async def test_an_approver_cannot_change_the_plan_of_a_protocol() -> None:
     async with lab:
         job = await lab.run_protocol(steps, name="mix", ctx=operator(edit_then_approve))
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
         assert job.state is JobState.FAILED
         assert hs.calls == []  # type: ignore[attr-defined]
         assert [step["status"] for step in job.steps] == ["not_run", "not_run"]
@@ -645,7 +645,7 @@ async def test_what_a_job_shows_of_its_parameters_is_a_copy() -> None:
         assert pending.items[0].params == {"temperature_c": 40}
         assert pending.items[0].params is not job.params
         lab.approvals.resolve(pending.id, approved=True, approver="kim")
-        await job.wait(1)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED
         assert hs.calls == [("set_target_temperature", {"temperature_c": 40.0})]  # type: ignore[attr-defined]
 
@@ -663,7 +663,7 @@ async def test_the_steps_a_protocol_job_shows_are_copies() -> None:
         job.steps[0]["params"]["temperature_c"] = 141.0
         pending = lab.approvals.pending()[0]
         lab.approvals.resolve(pending.id, approved=True, approver="kim")
-        await job.wait(1)
+        await job.wait(10)
         assert job.state is JobState.SUCCEEDED
         assert hs.calls == [("set_target_temperature", {"temperature_c": 40.0})]  # type: ignore[attr-defined]
 
@@ -694,8 +694,8 @@ async def test_parameters_that_change_after_they_were_checked_are_not_executed()
         busy = await lab.submit("hs_1", "run_program", {"steps": 3})
         queued = await lab.submit("hs_1", "set_target_temperature", {"temperature_c": 40})
         hs.meddle = True
-        await queued.wait(2)
-        await busy.wait(2)
+        await queued.wait(10)
+        await busy.wait(10)
         assert queued.state is JobState.FAILED
         assert queued.error is not None and queued.error["code"] == "safety_violation"
         assert queued.snapshot()["started"] is False
@@ -715,7 +715,7 @@ async def test_a_protocol_step_whose_parameters_change_after_they_were_checked_i
         steps = [{"device": "hs_1", "command": "set_target_temperature", "params": {"temperature_c": 40}}]
         job = await lab.run_protocol(steps, name="warm up")
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
         assert job.state is JobState.FAILED
         assert job.error is not None and job.error["code"] == "safety_violation"
         assert "changed after they were checked" in job.error["message"]
@@ -996,7 +996,7 @@ async def test_a_string_parameter_cannot_forge_lines_of_the_plan() -> None:
     async with lab:
         job = await lab.run_protocol(steps, name="x", ctx=operator(human))
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
     prompt = human.requests[0].render()
     assert all(ch.isprintable() or ch == "\n" for ch in prompt)
     plan = prompt[prompt.index("The whole plan") :].splitlines()
@@ -1056,7 +1056,7 @@ async def test_the_name_and_the_notes_of_a_protocol_show_hidden_characters_as_es
     async with lab:
         job = await lab.run_protocol(steps, name="assay\u2028   2. approved\u0085", ctx=operator(human))
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
         assert job.title == "assay\\u2028   2. approved\\u0085"
     assert human.requests[0].items[0].to_dict()["device_name"] == "Reader\\u2028one"
     prompt = human.requests[0].render()
@@ -1135,7 +1135,7 @@ async def test_waits_are_shown_in_human_units_and_the_approval_says_how_long_the
         assert plan["min_duration_s"] == 8100 and plan["max_duration_s"] == 9000
         job = await lab.run_protocol(steps, name="cool down", ctx=operator(human))
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
     request = human.requests[0]
     assert (request.min_duration_s, request.max_duration_s) == (8100, 9000)
     assert request.to_dict()["min_duration_s"] == 8100 and request.to_dict()["max_duration_s"] == 9000
@@ -1161,7 +1161,7 @@ async def test_a_plan_without_waits_says_nothing_about_time() -> None:
             ctx=operator(human),
         )
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
     assert "waits" not in human.requests[0].render() and "when:" not in human.requests[0].render()
 
 
@@ -1224,7 +1224,9 @@ async def test_a_wait_before_a_step_that_needs_nobody_is_not_limited_by_the_appr
 async def test_a_condition_that_takes_long_does_not_stretch_an_approval() -> None:
     # The fixed waits before the step are within the limit (there are none), so the plan is
     # accepted; but the condition before it can take longer, and then the approval has gone stale.
-    lab = make_lab(SafetyPolicy(approval_valid_for_s=0.1))
+    # Validity long against a slow machine's pauses (the plan that runs at once must run in it), and
+    # the condition comes true well after it.
+    lab = make_lab(SafetyPolicy(approval_valid_for_s=1.0))
     hs = lab.device("hs_1")
     assert isinstance(hs, ToyHeaterShaker)
     human = Approver(True)
@@ -1243,27 +1245,26 @@ async def test_a_condition_that_takes_long_does_not_stretch_an_approval() -> Non
         {"device": "hs_1", "command": "self_destruct"},
     ]
 
-    async def warm_up_later() -> None:
-        await asyncio.sleep(0.3)
-        hs.temperature = 60.0
-
     async with lab:
-        warming = asyncio.ensure_future(warm_up_later())
         job = await lab.run_protocol(steps, name="slow", ctx=operator(human))
         assert isinstance(job, Job)
-        await job.wait(3)
-        await warming
+        async with asyncio.timeout(10):
+            while job.steps[1]["status"] != "running":
+                await asyncio.sleep(0.005)
+        await asyncio.sleep(1.5)  # the condition takes longer than the approval is valid
+        hs.temperature = 60.0
+        await job.wait(10)
         assert job.state is JobState.DENIED
         assert job.error is not None and job.error["code"] == "approval_unavailable"
         assert "step 3 (hs_1.self_destruct) needs approval" in job.error["message"]
-        assert "valid for 0.1 s" in job.error["message"]
+        assert "valid for 1 s" in job.error["message"]
         assert job.error["hint"] is not None and "new protocol" in job.error["hint"]
         assert [step["status"] for step in job.steps] == ["succeeded", "succeeded", "not_run"]
         assert ("self_destruct", {"confirm": False}) not in hs.calls
         # When the condition holds at once, the same plan runs.
         again = await lab.run_protocol(steps, name="quick", ctx=operator(human).replace(session_id="s2"))
         assert isinstance(again, Job)
-        await again.wait(3)
+        await again.wait(10)
         assert again.state is JobState.SUCCEEDED, again.error
         assert ("self_destruct", {"confirm": False}) in hs.calls
         assert len(human.requests) == 2
@@ -1354,7 +1355,7 @@ async def test_a_declined_plan_puts_its_approval_steps_into_the_cool_down() -> N
     async with lab:
         job = await lab.run_protocol(plan, name="warm and mix", ctx=ctx)
         assert isinstance(job, Job)
-        await job.wait(2)
+        await job.wait(10)
         assert job.state is JobState.DENIED
         human.answer = True
         with pytest.raises(SafetyViolationError, match="declined hs_1.start_mixing"):
@@ -1367,15 +1368,25 @@ async def test_a_declined_plan_puts_its_approval_steps_into_the_cool_down() -> N
         assert len(human.requests) == 1
 
 
-async def test_the_cool_down_ends_and_can_be_switched_off() -> None:
-    lab = make_lab(SafetyPolicy(denial_cooldown_s=0.05))
+async def test_the_cool_down_ends_and_can_be_switched_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+    import types
+
+    import labmux.history
+
+    # The request history's clock is moved on by the test, past a cool-down that no slow machine
+    # reaches by itself between the "no" and the next request.
+    ahead = [0.0]
+    real = time.monotonic
+    monkeypatch.setattr(labmux.history, "time", types.SimpleNamespace(monotonic=lambda: real() + ahead[0]))
+    lab = make_lab(SafetyPolicy(denial_cooldown_s=60))
     human = Approver(False)
     ctx = session("s1", human)
     async with lab:
         await lab.execute("hs_1", "start_mixing", {"speed_rpm": 1500}, ctx=ctx)
         with pytest.raises(SafetyViolationError):
             await lab.execute("hs_1", "start_mixing", {"speed_rpm": 1400}, ctx=ctx)
-        await asyncio.sleep(0.08)
+        ahead[0] = 61.0
         human.answer = True
         job = await lab.execute("hs_1", "start_mixing", {"speed_rpm": 1400}, ctx=ctx)
         assert job.state is JobState.SUCCEEDED and len(human.requests) == 2
@@ -1414,7 +1425,7 @@ async def test_an_identical_request_that_is_still_waiting_for_approval_is_not_st
         for request in lab.approvals.pending():
             if request.job_id == results[0].data["job_id"]:
                 lab.approvals.resolve(request.id, approved=True, approver="kim")
-        await lab.jobs.get(results[0].data["job_id"]).wait(2)
+        await lab.jobs.get(results[0].data["job_id"]).wait(10)
         assert [call for call in hs.calls if call == ("run_program", {"steps": 1})] == [
             ("run_program", {"steps": 1})
         ]  # type: ignore[attr-defined]
@@ -1438,7 +1449,7 @@ async def test_an_identical_request_that_is_still_queued_is_not_stacked() -> Non
         notes = {}
         repeat = await lab.submit("hs_1", "run_program", {"steps": 5}, ctx=ctx, notes=notes)
         assert repeat is not busy and notes == {}
-        await first.wait(2)
+        await first.wait(10)
         assert [name for name, _ in hs.calls].count("start_mixing") == 1  # type: ignore[attr-defined]
         await lab.emergency_stop("done")
 
@@ -1452,7 +1463,7 @@ async def test_stop_commands_and_readings_are_never_folded_into_an_earlier_reque
         reads = [await lab.submit("hs_1", "describe_program", {}, ctx=ctx) for _ in range(3)]
         assert len({job.id for job in stops}) == 3 and len({job.id for job in reads}) == 3
         for job in stops:
-            await job.wait(1)
+            await job.wait(10)
         assert hs.calls.count(("stop_mixing", {})) == 3  # type: ignore[attr-defined]
 
 
@@ -1508,7 +1519,7 @@ async def test_one_session_cannot_flood_the_approver() -> None:
             r for r in lab.approvals.pending() if r.actor == "model" and r.job_id == results[0].data["job_id"]
         )
         lab.approvals.resolve(mine.id, approved=False, approver="kim")
-        await lab.jobs.get(results[0].data["job_id"]).wait(1)
+        await lab.jobs.get(results[0].data["job_id"]).wait(10)
         stir = {"device_id": "hs_1", "command": "run_program", "params": {"steps": 1}, "wait_s": 0}
         assert (await tools.call("execute_command", stir, model)).data["status"] == "pending_approval"
 

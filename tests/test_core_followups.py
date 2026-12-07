@@ -72,9 +72,15 @@ pytestmark = pytest.mark.anyio
 # ----------------------------------------------------------------------
 # F1: a caller waits for a decision only on an approval it answers itself
 
+#: How long an approval waits for its decision here - nobody decides - and how soon a caller that
+#: must not wait for it gets its answer (after its own wait_s of 0.1 s): far apart, so that a busy
+#: computer cannot make the one look like the other.
+APPROVAL_WAIT_S = 30.0
+RETURNS_WITHIN_S = 5.0
+
 
 async def test_f1_duplicate_does_not_wait_for_somebody_elses_decision() -> None:
-    lab = make_lab(SafetyPolicy(approval_timeout_s=1.5))
+    lab = make_lab(SafetyPolicy(approval_timeout_s=APPROVAL_WAIT_S))
     async with lab:
         lab.approvals.attach_channel("console")
         first = CallContext(actor="a", session_id="s1", request_id="r-a", approver=None)
@@ -89,13 +95,13 @@ async def test_f1_duplicate_does_not_wait_for_somebody_elses_decision() -> None:
         )
         took = time.monotonic() - started
         assert again is job and notes.get("duplicate_of_pending")
-        assert took < 1.0
+        assert took < RETURNS_WITHIN_S
         assert again.state is JobState.PENDING_APPROVAL
         assert asked.requests == []  # the approval is the first caller's, not this one's
 
 
 async def test_f1_replay_does_not_wait_for_the_decision() -> None:
-    lab = make_lab(SafetyPolicy(approval_timeout_s=1.5))
+    lab = make_lab(SafetyPolicy(approval_timeout_s=APPROVAL_WAIT_S))
     async with lab:
         lab.approvals.attach_channel("console")
         first = CallContext(actor="a", session_id="s1", request_id="same", approver=None)
@@ -108,7 +114,7 @@ async def test_f1_replay_does_not_wait_for_the_decision() -> None:
             "hs_1", "start_mixing", {"speed_rpm": 500}, ctx=retry, wait_s=0.1, notes=notes
         )
         assert again is job and notes.get("replayed")
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < RETURNS_WITHIN_S
         assert asked.requests == []
 
 
@@ -123,7 +129,7 @@ async def test_f1_own_approval_is_still_waited_for() -> None:
 
 
 async def test_f1_protocol_duplicate_through_the_tools_returns_after_its_own_wait() -> None:
-    lab = make_lab(SafetyPolicy(approval_timeout_s=1.5))
+    lab = make_lab(SafetyPolicy(approval_timeout_s=APPROVAL_WAIT_S))
     async with lab:
         lab.approvals.attach_channel("console")
         tools = Toolset(lab)
@@ -135,7 +141,7 @@ async def test_f1_protocol_duplicate_through_the_tools_returns_after_its_own_wai
         second = CallContext(actor="a", session_id="s1", approver=asked)
         started = time.monotonic()
         again = await tools.call("run_protocol", {"name": "p", "steps": steps, "wait_s": 0.1}, second)
-        assert time.monotonic() - started < 1.0
+        assert time.monotonic() - started < RETURNS_WITHIN_S
         assert again.data["duplicate_of_pending"] is True
         assert again.data["job_id"] == result.data["job_id"]
         assert asked.requests == []
@@ -1172,7 +1178,9 @@ async def test_g2_the_agent_alert_fires_on_a_stop_that_was_not_accepted_and_not_
     from labmux.agent.backend import ToolCall
     from labmux.agent.loop import _stop_alert
 
-    lab = make_lab(SafetyPolicy(stop_timeout_s=0.05))
+    # Long enough for every device to accept the stop on a busy computer too; the balance that
+    # never answers is waited for that long.
+    lab = make_lab(SafetyPolicy(stop_timeout_s=1.0))
     async with lab:
         accepted = await lab.emergency_stop("test")
         assert "Every device accepted the stop" in accepted["message"]

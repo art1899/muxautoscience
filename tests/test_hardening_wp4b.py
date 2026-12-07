@@ -411,9 +411,9 @@ class _SlowStarter(_OptionalHeater):
 
 async def test_a_device_can_have_a_connect_time_out_of_its_own() -> None:
     lab = Lab("t", policy=SafetyPolicy(connect_timeout_s=0.05))
-    lab.add_device(_SlowStarter("patient"), connect_timeout_s=2)
+    lab.add_device(_SlowStarter("patient"), connect_timeout_s=10)
     lab.add_device(_SlowStarter("hasty"))
-    assert lab.connect_timeout_s("patient") == 2.0
+    assert lab.connect_timeout_s("patient") == 10.0
     assert lab.connect_timeout_s("hasty") == 0.05
     async with lab:
         assert lab.device("patient").state.value == "idle"
@@ -1273,7 +1273,9 @@ async def _kit(driver: Device) -> list[str]:
     from labmux.testing import check_driver
 
     exercise = {"start_mixing": {"speed_rpm": 300}, "set_target_temperature": {"temperature_c": 30}}
-    report = await check_driver(driver, exercise=exercise, limit_s=0.3)
+    # A limit long against a slow machine's pauses (a sound driver must pass it), and far below the
+    # hour that a stop holding on to its cancellation takes.
+    report = await check_driver(driver, exercise=exercise, limit_s=1.0)
     return [f"{f.where}: {f.message}" for f in report.errors]
 
 

@@ -89,6 +89,11 @@ async def pin(running: RunningServer, directory: Path, ca: bytes | None = None) 
     return directory
 
 
+#: The time limit of the calls of a device on which a test leaves a call unanswered: the calls of
+#: connect() still have to be answered within it, on a busy computer too.
+UNANSWERED_S = 3.0
+
+
 def options(features_dir: Path, port: int, **extra: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "host": "127.0.0.1",
@@ -97,8 +102,10 @@ def options(features_dir: Path, port: int, **extra: Any) -> dict[str, Any]:
         "tls": False,
         "stop_commands": ["ShakerController.StopShaking"],
         "metadata": {"SampleStore.OperatorBadge": "B-7"},
-        "connect_timeout_s": 2,
-        "call_timeout_s": 2,
+        # Generous: a call is answered within these on a busy computer too.  A test that lets a
+        # call go unanswered gives it a shorter limit of its own.
+        "connect_timeout_s": 10,
+        "call_timeout_s": 10,
     }
     base.update(extra)
     return base
@@ -276,15 +283,18 @@ async def test_observable_command_reports_progress_through_a_lab(
     server.instrument.step_s = 0.03
     seen: list[float] = []
     messages: set[str] = set()
+
+    def progress(event: Any) -> None:  # every report, not those a poll happens to see
+        if event.type == "job.progress" and event.data["progress"] is not None:
+            seen.append(event.data["progress"])
+            messages.add(event.data["message"])
+
     async with lab_with(device) as lab:
+        lab.events.add_listener(progress)
         job = await lab.submit(
             "shaker_1", "incubation_service_incubate", {"duration": 2.0, "label": "run 1"}, ctx=ctx()
         )
-        while not job.finished:
-            if job.progress is not None:
-                seen.append(job.progress)
-                messages.add(job.message)
-            await asyncio.sleep(0.005)
+        assert await job.wait(30)
     assert job.state is JobState.SUCCEEDED, job.error
     assert job.result == {"report": "incubated run 1\n[2Jdone"}  # escape sequence stripped, line kept
     assert seen and 0 < max(seen) <= 1.0
@@ -396,7 +406,7 @@ async def test_a_call_that_times_out_has_an_unknown_outcome_and_is_not_resent(
     server: RunningServer, pinned: Path
 ) -> None:
     server.instrument.hang = asyncio.Event()
-    dev = Sila2Device("s1", options=options(pinned, server.port, call_timeout_s=0.3))
+    dev = Sila2Device("s1", options=options(pinned, server.port, call_timeout_s=UNANSWERED_S))
     await dev.connect()
     try:
         with pytest.raises(OutcomeUnknownError) as caught:
@@ -458,9 +468,8 @@ async def test_direct_cancellation_propagates(device: Sila2Device, server: Runni
     task = asyncio.ensure_future(
         device.invoke("incubation_service_incubate", {"duration": 1.0, "label": "x"})
     )
-    while not server.instrument.calls:
+    while not device._running:  # the server's confirmation, with the execution's id, has reached the bridge
         await asyncio.sleep(0.005)
-    await asyncio.sleep(0.05)  # the server's confirmation has reached the bridge
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -862,15 +871,17 @@ async def test_the_steps_of_a_stop_share_the_time_the_lab_gives_it(
     server: RunningServer, pinned: Path
 ) -> None:
     server.instrument.cancel_hangs = asyncio.Event()
-    dev = Sila2Device("s1", options=options(pinned, server.port, call_timeout_s=30))  # stop_call_timeout_s 3
-    dev.stop_timeout_s = 0.6
+    dev = Sila2Device("s1", options=options(pinned, server.port, call_timeout_s=30, stop_call_timeout_s=30))
+    # Three steps share 3.6 s: the silent CancelAll gets 1.2 s, StopShaking up to 1.2 s.  The stop
+    # keeps 0.4 s in hand, which is large against how late a busy computer runs it.
+    dev.stop_timeout_s = 4.0
     await dev.connect()
     try:
         await dev.invoke("shaker_controller_start_shaking", {"speed": 800})
         started = time.monotonic()
         with pytest.raises(DeviceError, match="cancel controller refused or did not answer"):
             await dev.stop()
-        assert time.monotonic() - started < 0.6  # CancelAll got its share, not its 3 s
+        assert time.monotonic() - started < dev.stop_timeout_s  # CancelAll got its share, not its 30 s
         assert [c[0] for c in server.instrument.calls][-2:] == ["CancelAll", "StopShaking"]
         assert server.instrument.speed == 0
     finally:
@@ -917,7 +928,7 @@ async def test_a_silent_cancel_controller_does_not_keep_the_stop_commands_from_b
     server: RunningServer, pinned: Path
 ) -> None:
     server.instrument.cancel_hangs = asyncio.Event()
-    dev = Sila2Device("s1", options=options(pinned, server.port, call_timeout_s=30, stop_call_timeout_s=0.2))
+    dev = Sila2Device("s1", options=options(pinned, server.port, call_timeout_s=30, stop_call_timeout_s=1.0))
     await dev.connect()
     try:
         await dev.invoke("shaker_controller_start_shaking", {"speed": 800})
@@ -939,7 +950,7 @@ async def test_a_cancel_controller_that_cancels_nothing_is_not_believed(
     server.instrument.step_s = 30
     server.instrument.cancel_ignored = True  # it answers "ok" to everything
     dev = Sila2Device(
-        "shaker_1", options=options(pinned, server.port, cancel_wait_s=0.1, stop_call_timeout_s=0.2)
+        "shaker_1", options=options(pinned, server.port, cancel_wait_s=0.1, stop_call_timeout_s=1.0)
     )
     async with lab_with(dev) as lab:
         job = await lab.submit("shaker_1", *INCUBATE, ctx=ctx())
@@ -962,7 +973,8 @@ async def test_an_execution_whose_connection_was_cut_stays_on_the_books(tmp_path
     wire = await Wire(running.port).start()
     try:
         pinned = await pin(running, tmp_path / "f")
-        dev = Sila2Device("shaker_1", options=options(pinned, wire.port, stop_call_timeout_s=1))
+        # StopShaking goes over a new connection, after the server has been compared again.
+        dev = Sila2Device("shaker_1", options=options(pinned, wire.port, stop_call_timeout_s=5))
         async with lab_with(dev) as lab:
             job = await lab.submit("shaker_1", *INCUBATE, ctx=ctx())
             while not job.message.startswith("SiLA status"):
@@ -997,14 +1009,14 @@ async def test_a_connection_that_goes_silent_ends_an_observable_command_as_unkno
 ) -> None:
     server.instrument.step_s = 30
     wire = await Wire(server.port).start()
-    dev = Sila2Device("shaker_1", options=options(pinned, wire.port, call_timeout_s=0.3))
+    dev = Sila2Device("shaker_1", options=options(pinned, wire.port, call_timeout_s=UNANSWERED_S))
     try:
         async with lab_with(dev) as lab:
             job = await lab.submit("shaker_1", *INCUBATE, ctx=ctx())
             while not job.message.startswith("SiLA status"):
                 await asyncio.sleep(0.005)
             wire.flowing.clear()  # a pulled cable: nothing arrives any more, and nobody says so
-            assert await job.wait(10), "the job went on waiting for a server that cannot be heard"
+            assert await job.wait(30), "the job went on waiting for a server that cannot be heard"
             assert job.state is JobState.FAILED
             error = job.error or {}
             assert "outcome unknown" in error["message"] and error["retryable"] is False
@@ -1022,7 +1034,9 @@ async def test_an_observable_command_whose_start_was_never_answered_is_not_forgo
     wire = await Wire(running.port).start()
     try:
         pinned = await pin(running, tmp_path / "f")
-        dev = Sila2Device("s1", options=options(pinned, wire.port, call_timeout_s=0.3, stop_call_timeout_s=1))
+        dev = Sila2Device(
+            "s1", options=options(pinned, wire.port, call_timeout_s=UNANSWERED_S, stop_call_timeout_s=5)
+        )
         await dev.connect()
         wire.answering.clear()  # the request arrives; the confirmation with the execution's id never does
         with pytest.raises(OutcomeUnknownError, match="outcome unknown"):
@@ -1042,7 +1056,7 @@ async def test_an_observable_command_whose_start_was_never_answered_is_not_forgo
 async def test_stop_does_not_report_success_when_the_server_cannot_be_reached(tmp_path: Path) -> None:
     running = await start_server()
     pinned = await pin(running, tmp_path / "f")
-    quick = {"connect_timeout_s": 0.3, "stop_call_timeout_s": 0.3}
+    quick = {"connect_timeout_s": 2.0, "stop_call_timeout_s": 1.0}  # the first connect() succeeds
     dev = Sila2Device("s1", options=options(pinned, running.port, **quick))
     await dev.connect()
     await dev.invoke("shaker_controller_start_shaking", {"speed": 800})
@@ -1072,9 +1086,8 @@ async def test_the_cancel_controller_is_called_with_the_configured_metadata(
     await dev.connect()
     try:
         task = asyncio.ensure_future(dev.invoke(*INCUBATE))
-        while not server.instrument.calls:
+        while not dev._running:  # the bridge has the execution's id, which CancelCommand needs
             await asyncio.sleep(0.005)
-        await asyncio.sleep(0.05)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -1123,7 +1136,8 @@ async def test_a_server_that_changed_behind_a_reconnect_is_refused(tmp_path: Pat
             wire.cut()  # ... and gRPC would reconnect without a word
             await asyncio.sleep(0.1)
             refusal = None
-            for _ in range(50):
+            deadline = time.monotonic() + 30  # gRPC reconnects in its own time
+            while time.monotonic() < deadline:
                 try:
                     await dev.invoke(*start)
                 except IdentityMismatchError as exc:
@@ -1147,7 +1161,8 @@ async def test_a_server_that_changed_behind_a_reconnect_is_refused(tmp_path: Pat
         wires[2].target_port = updated.port
         wires[2].cut()
         refused = False
-        for _ in range(50):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
             try:
                 await dev.invoke(*start)
             except IdentityMismatchError:

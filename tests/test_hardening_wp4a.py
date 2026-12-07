@@ -170,7 +170,7 @@ def events(lab: Lab, job_id: str | None = None) -> list[str]:
     return [r["event"] for r in lab.audit.recent(500) if job_id is None or r.get("job") == job_id]
 
 
-async def until(condition: Any, timeout_s: float = 2.0) -> None:
+async def until(condition: Any, timeout_s: float = 10.0) -> None:
     """Wait until ``condition()`` is true (polling)."""
     async with asyncio.timeout(timeout_s):
         while not condition():
@@ -190,7 +190,7 @@ async def test_a_stop_command_ends_the_timed_job_it_stops(notices: bool) -> None
         await until(lambda: rig.rpm == 300.0)
         stop = await lab.execute("rig_1", "stop_agitating")
         assert stop.state is JobState.SUCCEEDED
-        assert await run.wait(1.0), "the stopped job sits there for the rest of its ten minutes"
+        assert await run.wait(10), "the stopped job sits there for the rest of its ten minutes"
         assert run.state is JobState.CANCELLED
         assert run.error is not None and run.error["code"] == "stopped"
         assert "stop" in run.error["message"]
@@ -208,14 +208,19 @@ async def test_a_stop_command_ends_the_timed_job_it_stops(notices: bool) -> None
 async def test_a_stop_command_of_another_capability_leaves_the_job_alone() -> None:
     lab, rig = rig_lab()
     async with lab:
-        run = await lab.submit("rig_1", "agitate", {"duration_s": 0.3})
+        # Ten minutes: it is still running whenever this test looks, however slow the machine.
+        run = await lab.submit("rig_1", "agitate", {"duration_s": 600})
         await until(lambda: rig.rpm == 300.0)
         assert (await lab.execute("rig_1", "stop_heating")).state is JobState.SUCCEEDED
         await asyncio.sleep(0.05)
         assert not run.finished and rig.rpm == 300.0
-        assert await run.wait(2.0)
-        assert run.state is JobState.SUCCEEDED
         assert rig.stops == 0
+        # Its own capability's stop command is what ends it.
+        stop = await lab.execute("rig_1", "stop_agitating")
+        assert await run.wait(10)
+        assert run.state is JobState.CANCELLED
+        assert run.error is not None and run.error["code"] == "stopped"
+        assert stop.state is JobState.SUCCEEDED and rig.stops == 0
 
 
 async def test_a_stop_command_ends_only_the_jobs_of_its_own_capability() -> None:
@@ -228,13 +233,13 @@ async def test_a_stop_command_ends_only_the_jobs_of_its_own_capability() -> None
         hold = await lab.submit("rig_1", "hold", {"duration_s": 600})  # allowed while busy
         await until(lambda: rig.heater == 60.0)
         stop = await lab.execute("rig_1", "stop_heating")
-        assert await hold.wait(1.0)
+        assert await hold.wait(10)
         assert hold.state is JobState.CANCELLED
         assert hold.error is not None and hold.error["code"] == "stopped"
         assert hold.error["message"] == f"rig_1.hold was stopped by stop_heating (job {stop.id})"
         assert not run.finished and rig.rpm == 300.0
         await lab.execute("rig_1", "stop_agitating")
-        assert await run.wait(1.0) and run.state is JobState.CANCELLED
+        assert await run.wait(10) and run.state is JobState.CANCELLED
         assert rig.stops == 0
 
 
@@ -271,7 +276,7 @@ async def test_a_stop_command_of_the_drivers_own_ends_a_timed_command_of_the_dri
         timed = await lab.submit("s_1", "start_shaking", {"duration_s": 600})
         await until(lambda: shaker.rpm == 500.0)
         await lab.execute("s_1", "stop_shaking")
-        assert await timed.wait(1.0) and timed.state is JobState.CANCELLED
+        assert await timed.wait(10) and timed.state is JobState.CANCELLED
         assert timed.error is not None and timed.error["code"] == "stopped"
         assert shaker.stops == 0 and shaker.state is DeviceState.IDLE
 
@@ -283,7 +288,7 @@ async def test_a_command_that_reports_it_was_stopped_ends_cancelled_without_a_de
         run = await lab.submit("rig_1", "agitate", {"duration_s": 600})
         await until(lambda: rig.rpm == 300.0)
         rig._agitation_run += 1  # somebody pressed the stop key on the instrument
-        assert await run.wait(1.0)
+        assert await run.wait(10)
         assert run.state is JobState.CANCELLED
         assert run.error is not None
         assert run.error["code"] == "stopped" and run.error["message"] == "agitation was stopped early"
@@ -305,7 +310,7 @@ async def test_a_protocol_step_that_was_stopped_ends_the_protocol_as_cancelled()
         await until(lambda: rig.rpm == 300.0)
         stop = await lab.execute("rig_1", "stop_agitating")
         assert stop.state is JobState.SUCCEEDED
-        assert await protocol.wait(1.0)
+        assert await protocol.wait(10)
         assert protocol.state is JobState.CANCELLED
         assert protocol.error is not None and protocol.error["code"] == "stopped"
         assert "step 1 of 2" in protocol.error["message"]
@@ -322,7 +327,7 @@ async def test_the_reason_a_lab_gives_when_it_cancels_a_job_is_kept() -> None:
         await until(lambda: rig.rpm == 300.0)
         assert run._task is not None
         run._task.cancel("the operator pulled the plug")
-        assert await run.wait(1.0)
+        assert await run.wait(10)
         assert run.state is JobState.CANCELLED
         assert run.error is not None and run.error["message"] == "the operator pulled the plug"
 
@@ -347,7 +352,7 @@ async def test_a_reading_past_its_time_limit_fails_alone() -> None:
         assert rig.state is DeviceState.BUSY
         assert "device.stopped" not in events(lab)
         await lab.execute("rig_1", "stop_agitating")
-        assert await run.wait(1.0)
+        assert await run.wait(10)
 
 
 async def test_an_acting_command_past_its_time_limit_still_stops_the_device() -> None:
@@ -373,9 +378,16 @@ async def test_an_acting_command_past_its_time_limit_still_stops_the_device() ->
 
 
 class Stubborn(Rig):
-    """A driver whose command swallows its cancellation and carries on for a while."""
+    """A driver whose command swallows its cancellation and carries on for a while.
+
+    The tests give it far longer than any limit they check (a minute) and end it themselves
+    (``released``), so that a lab that waited for it cannot pass for one that did not, however
+    slow the machine.
+    """
 
     driver = "toy.wp4_stubborn"
+    #: Set by a test: the command ends now, as it would have at the end of its time.
+    released = False
 
     @command(risk=Risk.LOW, long_running=True)
     async def grind(self, duration_s: Annotated[float, Q("s", gt=0, le=3600)] = 0.6) -> None:
@@ -383,7 +395,7 @@ class Stubborn(Rig):
         self.log.append("grind")
         loop = asyncio.get_running_loop()
         end = loop.time() + duration_s
-        while loop.time() < end:
+        while loop.time() < end and not self.released:
             try:
                 await asyncio.sleep(0.01)
             except asyncio.CancelledError:
@@ -395,12 +407,13 @@ async def test_closing_does_not_wait_for_ever_for_a_job_that_does_not_give_way()
     dev = Stubborn("st_1")
     lab.add_device(dev)
     await lab.start()
-    job = await lab.submit("st_1", "grind", {"duration_s": 0.6})
+    job = await lab.submit("st_1", "grind", {"duration_s": 60})
     await until(lambda: "grind" in dev.log)
     loop = asyncio.get_running_loop()
     began = loop.time()
     await lab.close()
-    assert loop.time() - began < 0.3  # 2 x stop_timeout_s and a little, not the 0.6 s of the command
+    # 2 x stop_timeout_s (0.1 s) and room for a slow machine, not the minute of the command.
+    assert loop.time() - began < 10
     assert job.state is JobState.CANCELLED
     assert job.error is not None and "did not give way" in job.error["message"]
     assert "abandoned" in job.error["message"]
@@ -410,7 +423,9 @@ async def test_closing_does_not_wait_for_ever_for_a_job_that_does_not_give_way()
     assert dev.state is DeviceState.DISCONNECTED
     assert dev.stops == 0  # closing stops no device
     assert job._task is not None
-    await asyncio.wait([job._task], timeout=2)  # it ends by itself later, without complaint
+    dev.released = True
+    await asyncio.wait([job._task], timeout=10)  # it ends by itself later, without complaint
+    assert job._task.done()
     assert job.state is JobState.CANCELLED
 
 
@@ -419,23 +434,28 @@ async def test_close_takes_a_time_limit_of_its_own() -> None:
     dev = Stubborn("st_1")
     lab.add_device(dev)
     await lab.start()
-    job = await lab.submit("st_1", "grind", {"duration_s": 0.6})
+    job = await lab.submit("st_1", "grind", {"duration_s": 60})
     await until(lambda: "grind" in dev.log)
-    async with asyncio.timeout(0.4):
+    async with asyncio.timeout(5):  # its own 0.05 s with room for a slow machine, not 2 x 10 s
         await lab.close(timeout_s=0.05)
     assert job.state is JobState.CANCELLED
     assert job._task is not None
-    await asyncio.wait([job._task], timeout=2)
+    dev.released = True
+    await asyncio.wait([job._task], timeout=10)
+    assert job._task.done()
 
 
 async def test_while_the_lab_closes_only_stops_are_accepted() -> None:
+    # The lab closes while the command holds on to its cancellation (the close waits up to a
+    # minute for it): everything below happens in that time, however slow the machine, and then
+    # the command ends and the close goes on.
     lab = Lab("wp4", policy=SafetyPolicy(confirm_at="high", stop_timeout_s=0.1))
     dev = Stubborn("st_1")
     lab.add_device(dev)
     await lab.start()
-    job = await lab.submit("st_1", "grind", {"duration_s": 0.6})
+    job = await lab.submit("st_1", "grind", {"duration_s": 60})
     await until(lambda: "grind" in dev.log)
-    closing = asyncio.ensure_future(lab.close())
+    closing = asyncio.ensure_future(lab.close(timeout_s=60))
     await until(lambda: "ignored a cancellation" in dev.log)
     from labmux.errors import ShuttingDownError
 
@@ -451,10 +471,13 @@ async def test_while_the_lab_closes_only_stops_are_accepted() -> None:
     stop = await lab.execute("st_1", "stop_agitating")
     assert stop.state is JobState.SUCCEEDED
     assert (await lab.stop_device("st_1", "smoke"))["outcome"] == "stopped"
-    await closing
+    assert not closing.done()
+    dev.released = True
+    async with asyncio.timeout(10):
+        await closing
     assert job.state is JobState.CANCELLED
     assert job._task is not None
-    await asyncio.wait([job._task], timeout=2)
+    await asyncio.wait([job._task], timeout=10)
 
 
 # ---------------------------------------------------------------------------
@@ -493,10 +516,10 @@ async def test_waiting_for_an_approval_to_be_decided_is_bounded(monkeypatch: pyt
 
     ctx = CallContext(actor="pat", source="test", approver=approver, approver_trust="operator")
     async with lab:
-        async with asyncio.timeout(1.0):
+        async with asyncio.timeout(10):  # not the broker's answer, which never comes
             job = await lab.execute("rig_1", "agitate", {"duration_s": 1}, ctx=ctx, wait_s=0.01)
         assert job.state is JobState.PENDING_APPROVAL
-        async with asyncio.timeout(1.0):
+        async with asyncio.timeout(10):
             result = await Toolset(lab).call(
                 "run_protocol",
                 {"name": "p", "steps": [{"device": "rig_1", "command": "agitate"}], "wait_s": 0.01},
@@ -623,7 +646,10 @@ class BadStop(Device):
 
 @pytest.mark.parametrize("caller", ["waits", "goes-away"])
 async def test_no_stop_of_one_device_keeps_the_others_from_being_stopped(caller: str) -> None:
-    lab, rig = rig_lab(SafetyPolicy(confirm_at="high", stop_timeout_s=0.1))
+    # A stop_timeout_s long against the scheduling noise of a slow machine, so that the bound
+    # below can tell "within the one time limit" from "one limit after another" (two of the bad
+    # stops never answer: in turn they would take at least twice as long).
+    lab, rig = rig_lab(SafetyPolicy(confirm_at="high", stop_timeout_s=1.0))
     bad = {
         how: BadStop(f"bad_{n}") for n, how in enumerate(["raises", "raises-cancelled", "hangs", "swallows"])
     }
@@ -646,7 +672,7 @@ async def test_no_stop_of_one_device_keeps_the_others_from_being_stopped(caller:
         else:
             summary = await stopping
         # Within stop_timeout_s and a little: the stops that do not answer are not waited for.
-        assert loop.time() - began < 0.1 + 0.15
+        assert loop.time() - began < 1.0 + 0.8
         assert summary["devices"]["rig_1"] == {"outcome": "stopped"}
         for how, device in bad.items():
             assert summary["devices"][device.id]["outcome"] == "failed", how
@@ -668,7 +694,7 @@ async def test_cancelling_a_protocol_twice_does_not_interrupt_a_step_that_cannot
         await until(lambda: "park begins" in rig.log)
         for _ in range(3):  # a model or a UI that retries
             await lab.cancel(protocol.id, ctx=None)
-        assert await protocol.wait(1.0)
+        assert await protocol.wait(10)
         assert rig.log[-1] == "parked"  # the step ran to its end
         assert protocol.state is JobState.CANCELLED
         assert "after step 1 of 2" in protocol.error["message"]  # type: ignore[index]
@@ -720,7 +746,7 @@ async def test_an_overlapping_retry_with_the_same_request_id_gets_the_same_job()
         second = await lab.submit("rig_1", "agitate", {"duration_s": 0.05}, ctx=ctx, notes=notes)
         job = await first
         assert second is job and notes == {"replayed": True}
-        assert await job.wait(1.0)
+        assert await job.wait(10)
         assert dev.log.count("agitate") == 1
         assert events(lab).count("command.started") == 1
         replayed = next(r for r in lab.audit.recent(50) if r["event"] == "command.replayed")
@@ -744,7 +770,7 @@ async def test_an_overlapping_retry_gets_the_same_refusal_and_a_later_one_is_che
         assert events(lab).count("command.rejected") == 1  # one request, one refusal
         dev.refuse = False
         job = await lab.submit("rig_1", "agitate", {"duration_s": 0.05}, ctx=ctx)
-        assert await job.wait(1.0) and job.state is JobState.SUCCEEDED
+        assert await job.wait(10) and job.state is JobState.SUCCEEDED
 
 
 async def test_an_overlapping_request_id_for_other_content_is_a_conflict() -> None:
@@ -759,7 +785,7 @@ async def test_an_overlapping_request_id_for_other_content_is_a_conflict() -> No
         with pytest.raises(InvalidParametersError, match="already used for a different request"):
             await lab.submit("rig_1", "agitate", {"duration_s": 0.5}, ctx=ctx)
         job = await first
-        assert await job.wait(1.0)
+        assert await job.wait(10)
         conflict = next(r for r in lab.audit.recent(50) if r["event"] == "request.conflict")
         assert conflict["request_id"] == "r-3" and conflict["session"] == "s1"
 
@@ -776,20 +802,29 @@ async def test_two_overlapping_protocols_with_the_same_request_id_run_once() -> 
         second = await lab.run_protocol(steps, name="mix", ctx=ctx)
         job = await first
         assert second is job
-        assert isinstance(job, Job) and await job.wait(1.0)
+        assert isinstance(job, Job) and await job.wait(10)
         assert dev.log.count("agitate") == 1
         assert "protocol.replayed" in events(lab)
 
 
-async def test_a_request_id_is_forgotten_after_its_time_limit() -> None:
+async def test_a_request_id_is_forgotten_after_its_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+    import types
+
+    import labmux.history
     from labmux.context import CallContext
 
-    lab, _dev = rig_lab(SafetyPolicy(confirm_at="high", request_id_ttl_s=0.05, duplicate_window_s=0))
+    # The request history's clock is moved on by the test, past a time limit that no slow machine
+    # reaches by itself between the first request and its retry.
+    ahead = [0.0]
+    real = time.monotonic
+    monkeypatch.setattr(labmux.history, "time", types.SimpleNamespace(monotonic=lambda: real() + ahead[0]))
+    lab, _dev = rig_lab(SafetyPolicy(confirm_at="high", request_id_ttl_s=60, duplicate_window_s=0))
     ctx = CallContext(actor="model", session_id="s1", request_id="r-4")
     async with lab:
         first = await lab.execute("rig_1", "agitate", {"duration_s": 0.01}, ctx=ctx)
         assert (await lab.submit("rig_1", "agitate", {"duration_s": 0.01}, ctx=ctx)) is first
-        await asyncio.sleep(0.1)
+        ahead[0] = 61.0
         again = await lab.execute("rig_1", "agitate", {"duration_s": 0.02}, ctx=ctx)  # no conflict now
         assert again is not first and again.state is JobState.SUCCEEDED
 
@@ -801,8 +836,9 @@ async def test_a_queued_twin_is_seen_by_the_repeat_check() -> None:
     lab, _rig = rig_lab(SafetyPolicy(confirm_at="high"))
     ctx = CallContext(actor="model", session_id="s1")
     async with lab:
+        # A minute: the device is still busy with it whenever this test looks, however slow the machine.
         holder = await lab.submit(
-            "rig_1", "park", {"duration_s": 0.2}, ctx=CallContext(actor="op", session_id="op")
+            "rig_1", "park", {"duration_s": 60}, ctx=CallContext(actor="op", session_id="op")
         )
         queued = await lab.submit("rig_1", "agitate", {"duration_s": 0.01}, ctx=ctx)
         assert queued.state is JobState.QUEUED
@@ -810,7 +846,8 @@ async def test_a_queued_twin_is_seen_by_the_repeat_check() -> None:
             lab._history_key(lab._build_request("rig_1", "agitate", {"duration_s": 0.01}, ctx)), 60
         )
         assert earlier is not None and earlier.job_id == queued.id and earlier.ended_s_ago is None
-        assert await holder.wait(1.0) and await queued.wait(1.0)
+        await lab.cancel(holder.id, ctx=None)
+        assert await holder.wait(10) and await queued.wait(10)
 
 
 # ---------------------------------------------------------------------------
@@ -875,7 +912,7 @@ async def test_a_protocol_whose_approval_cannot_be_recorded_runs_no_step() -> No
     ctx = CallContext(actor="pat", source="test", approver=yes, approver_trust="operator")
     async with lab:
         job = await lab.run_protocol([{"device": "rig_1", "command": "agitate"}], name="p", ctx=ctx)
-        assert isinstance(job, Job) and await job.wait(1.0)
+        assert isinstance(job, Job) and await job.wait(10)
         assert job.state is JobState.FAILED and job.error is not None
         assert job.error["code"] == "audit_unavailable"
         assert rig.log == []
@@ -1058,7 +1095,7 @@ async def test_a_device_is_not_reconnected_under_a_running_job() -> None:
         await until(lambda: job.state is JobState.RUNNING)
         with pytest.raises(DeviceBusyError, match="busy with"):
             await lab.connect_device("unit_1", operator="pat")
-        assert await job.wait(1.0) and job.state is JobState.SUCCEEDED
+        assert await job.wait(10) and job.state is JobState.SUCCEEDED
         await lab.connect_device("unit_1", operator="pat")
         assert one.state is DeviceState.IDLE and bus._users == 1
 
@@ -1074,7 +1111,8 @@ async def test_reconnecting_is_bounded_by_the_connect_timeout() -> None:
     from labmux.transports import EmulatedTransport, ScriptedEmulator
 
     bus = EmulatedTransport(ScriptedEmulator({"1:PING": "1:OK"}))
-    lab = Lab("wp4", policy=SafetyPolicy(confirm_at="high", connect_timeout_s=0.05))
+    # The limit is far below the 10 s the slow unit takes, and far above what the other one does.
+    lab = Lab("wp4", policy=SafetyPolicy(confirm_at="high", connect_timeout_s=1.0))
     one, slow = BusUnit("unit_1", transport=bus), Slow("unit_2", transport=bus)
     lab.add_device(one)
     lab.add_device(slow)
@@ -1110,7 +1148,8 @@ async def test_a_second_start_waits_for_the_first() -> None:
 def line() -> Any:
     from labmux.transports import EmulatedTransport, ScriptedEmulator
 
-    return EmulatedTransport(ScriptedEmulator({"A?": "1", "B?": "2", "STOP": "OK"}), timeout_s=0.2)
+    # A generous limit: every exchange on it is expected to succeed (a test of a limit sets its own).
+    return EmulatedTransport(ScriptedEmulator({"A?": "1", "B?": "2", "STOP": "OK"}), timeout_s=5)
 
 
 @pytest.mark.parametrize(
@@ -1121,7 +1160,7 @@ async def test_what_runs_inside_an_exclusive_block_is_part_of_the_exchange(how: 
     tr = line()
     await tr.open()
     try:
-        async with asyncio.timeout(1.0):  # a deadlock fails here instead of hanging
+        async with asyncio.timeout(10):  # a deadlock fails here instead of hanging
             async with tr.exclusive():
                 if how == "plain":
                     assert await tr.ask("A?") == "1"
@@ -1146,7 +1185,7 @@ async def test_run_for_can_stop_the_instrument_from_inside_an_exclusive_block() 
         sent.append(await tr.ask("STOP"))
 
     try:
-        async with asyncio.timeout(1.0):
+        async with asyncio.timeout(10):
             async with tr.exclusive():
                 await run_for(0.02, then=stop, tick_s=0.01)
         assert sent == ["OK"]
@@ -1323,7 +1362,7 @@ async def test_an_approval_answered_from_another_thread_takes_effect_at_once() -
         began = loop.time()
         refused = await asyncio.to_thread(operator)
         assert "resolve_threadsafe" in refused
-        assert await job.wait(1.0) and job.state is JobState.SUCCEEDED
+        assert await job.wait(10) and job.state is JobState.SUCCEEDED
         assert loop.time() - began < 1.0  # not when the three-second expiry timer woke the loop
     detach()
 
@@ -1341,7 +1380,7 @@ async def test_a_second_different_answer_is_refused_with_the_first_and_recorded(
         with pytest.raises(ApprovalAlreadyDecidedError) as caught:  # before the job has even seen the "no"
             lab.approvals.resolve(approval_id, approved=True, approver="sam", channel="terminal")
         assert caught.value.details["first"] == {"approved": False, "approver": "kim", "channel": "web"}
-        assert await job.wait(1.0) and job.state is JobState.DENIED
+        assert await job.wait(10) and job.state is JobState.DENIED
         lab.approvals.resolve(approval_id, approved=False, approver="kim", channel="web")  # same: quiet
         with pytest.raises(ApprovalAlreadyDecidedError):  # also after the job has dealt with it
             lab.approvals.resolve(approval_id, approved=True, approver="sam")
@@ -1363,7 +1402,7 @@ async def test_an_event_says_what_was_true_when_it_was_published() -> None:
         with lab.events.subscribe() as subscription:
             steps = [{"device": "rig_1", "command": "park", "params": {"duration_s": 0.01}}, {"wait_s": 0.01}]
             job = await lab.run_protocol(steps, name="p")
-            assert isinstance(job, Job) and await job.wait(1.0)
+            assert isinstance(job, Job) and await job.wait(10)
             created = None
             while (event := await subscription.get(0.05)) is not None:
                 if event.type == "job.created":
@@ -1386,7 +1425,7 @@ async def test_progress_of_a_protocol_never_runs_backwards() -> None:
                 for n in range(4)
             ]
             job = await lab.run_protocol(steps, name="p")
-            assert isinstance(job, Job) and await job.wait(2.0)
+            assert isinstance(job, Job) and await job.wait(10)
             seen = []
             while (event := await subscription.get(0.05)) is not None:
                 if event.data.get("job_id") == job.id and event.data.get("progress") is not None:
@@ -1408,7 +1447,7 @@ async def test_closing_the_lab_ends_every_subscription() -> None:
     following = asyncio.ensure_future(follow())
     await asyncio.sleep(0.01)
     await lab.close()
-    async with asyncio.timeout(1.0):
+    async with asyncio.timeout(10):
         await following  # the iteration ended by itself
     assert seen[-1] == "lab.stopped"
     assert subscription.ended and await subscription.get(5) is None  # at once, not after 5 s
@@ -1537,7 +1576,7 @@ class ProgramRunner(Rig):
         if self.context_mode == "raises":
             raise RuntimeError("the program store is locked")
         if self.context_mode == "slow":
-            await asyncio.sleep(5)
+            await asyncio.sleep(30)
         if command != "start_program":
             return []
         lines = [f"step {n}: {text}" for n, text in enumerate(self.programs[params["name"]], 1)]
@@ -1586,7 +1625,7 @@ async def test_the_approver_reads_what_the_instrument_says_and_approves_it() -> 
         protocol = await lab.run_protocol(
             [{"device": "rig_1", "command": "start_program", "params": {"name": "pcr"}}], name="p", ctx=ctx
         )
-        assert isinstance(protocol, Job) and await protocol.wait(1.0)
+        assert isinstance(protocol, Job) and await protocol.wait(10)
         assert asked[2].items[0].instrument_notes == ("step 1: heat to 120 degC",)
 
 
@@ -1607,7 +1646,7 @@ async def test_what_the_instrument_says_is_bounded_and_never_holds_the_request_u
     lab, dev, ctx = program_lab(approver)
     dev.context_mode = mode
     async with lab:
-        async with asyncio.timeout(1.0):
+        async with asyncio.timeout(10):  # its 0.05 s and room for a slow machine, not the 30 s of "slow"
             job = await lab.execute("rig_1", "start_program", {"name": "pcr"}, ctx=ctx)
         assert job.state is JobState.SUCCEEDED
         notes = asked[0].items[0].instrument_notes
@@ -1682,7 +1721,7 @@ async def test_the_stop_command_of_a_capability_ends_the_timed_command_its_exten
         await until(lambda: shaker.rpm == 500.0)
         stop = await lab.execute("sh_1", "stop_shaking")  # declared by the base capability
         assert stop.state is JobState.SUCCEEDED
-        assert await timed.wait(1.0), "the stopped program would report progress for ten minutes"
+        assert await timed.wait(10), "the stopped program would report progress for ten minutes"
         assert timed.state is JobState.CANCELLED
         assert timed.error is not None and timed.error["code"] == "stopped"
         assert timed.error["message"] == f"sh_1.shake_program was stopped by stop_shaking (job {stop.id})"
@@ -1739,7 +1778,7 @@ async def test_closing_ends_even_if_a_driver_does_not_disconnect() -> None:
     rig = Stuck("rig_1")
     lab.add_device(rig)
     await lab.start()
-    async with asyncio.timeout(2.0):
+    async with asyncio.timeout(10):  # not the hour the driver would take
         await lab.close()
     assert rig.state is DeviceState.DISCONNECTED
     assert rig.last_error is not None and "did not complete within 0.1 s" in rig.last_error["message"]
@@ -1825,10 +1864,11 @@ async def test_an_instrument_description_that_ignores_its_time_limit_holds_nothi
     ctx = CallContext(actor="pat", source="test", approver=approver, approver_trust="operator")
     async with lab:
         loop = asyncio.get_running_loop()
-        loop.call_later(0.5, released.set)  # the hook gives up by itself only after this
+        loop.call_later(30, released.set)  # the hook gives up by itself only after this
         began = loop.time()
         job = await lab.execute("rig_1", "start_program", {"name": "pcr"}, ctx=ctx)
-        assert loop.time() - began < 0.4, "the request waited for a hook that was out of time"
+        # Its 0.05 s and room for a slow machine, not the 30 s the hook holds on for.
+        assert loop.time() - began < 10, "the request waited for a hook that was out of time"
         assert job.state is JobState.SUCCEEDED
         released.set()
         await asyncio.sleep(0.01)
@@ -1860,7 +1900,7 @@ def test_a_task_of_an_old_event_loop_that_ends_late_does_not_free_the_transport_
             held[0].get_coro().close()  # the old holder ends now, late (garbage collection)
             # Not started from within the block: an unrelated task, which has to wait.
             waiter = asyncio.get_running_loop().create_task(
-                tr.ask("A?", timeout_s=0.5), context=contextvars.Context()
+                tr.ask("A?", timeout_s=5), context=contextvars.Context()
             )
             await asyncio.sleep(0.02)
             free = waiter.done()

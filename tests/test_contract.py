@@ -553,10 +553,11 @@ async def test_run_for_reports_progress_to_the_job() -> None:
     timed = Timed("t")
     lab.add_device(timed)
     async with lab:
-        job = await lab.submit("t", "shake", {"duration_s": 0.2})
-        await asyncio.sleep(0.08)
+        job = await lab.submit("t", "shake", {"duration_s": 30})  # still shaking when it is looked at
+        async with asyncio.timeout(10):
+            while job.progress is None:  # the first tick
+                await asyncio.sleep(0.005)
         assert timed.running
-        assert job.progress is not None
         assert 0 < job.progress < 1
         assert "shaking" in job.message
         await lab.cancel(job.id)

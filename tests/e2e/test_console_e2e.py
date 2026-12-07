@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import os
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -62,6 +63,16 @@ from toys import ToyCentrifuge, ToyHeaterShaker, ToyScale
 
 pytestmark = [pytest.mark.e2e, pytest.mark.anyio]
 
+#: How long a test waits for the page to show what it must show, in ms.  Generous: a loaded CI
+#: runner can be many times slower than a laptop, and a wait that ends early fails a page that
+#: was right.  What the page itself must do and when (how long Approve waits, ...) is never
+#: loosened to match; only how long the test is prepared to look for it.
+WAIT_MS = 15_000
+expect.set_options(timeout=WAIT_MS)
+#: LABMUX_E2E_CPU_THROTTLE=10 runs every page ten times slower (Chromium's CPU throttle), to
+#: find out locally what a slow runner does to these tests.
+CPU_THROTTLE = float(os.environ.get("LABMUX_E2E_CPU_THROTTLE", "1"))
+
 TOKEN = "e2e-Operator-Token-7f3a9c1d5b2e8046a1c3"
 OPERATOR = "pat"
 DESKTOP = {"width": 1280, "height": 800}
@@ -86,9 +97,30 @@ HOSTILE_LINK = '<a href="javascript:window.__pwned=3">click me</a>'
 HOSTILE_URL = "javascript:window.__pwned=4"
 
 #: Runs before the page's own scripts (through the browser, so the page's CSP does not apply to it).
+#: It also notes, on the page's own clock, when each approval card was put on the page and when
+#: its Approve button first became available, so that a test measures the page's wait and not
+#: how late the test itself got to look (a slow machine makes the test look late).
 WATCH_PAGE = """
 window.__csp = [];
 document.addEventListener("securitypolicyviolation", (e) => window.__csp.push(e.violatedDirective + " " + e.blockedURI));
+window.__cardTimes = new WeakMap();
+new MutationObserver((records) => {
+  const now = performance.now();
+  for (const record of records) {
+    if (record.type === "childList") {
+      for (const node of record.addedNodes) {
+        if (!(node instanceof Element)) continue;
+        const cards = node.matches("article.card") ? [node] : [...node.querySelectorAll("article.card")];
+        for (const card of cards) {
+          if (!window.__cardTimes.has(card)) window.__cardTimes.set(card, { shown: now, ready: null });
+        }
+      }
+    } else if (record.target.matches(".btn-approve") && record.target.getAttribute("aria-disabled") === "false") {
+      const times = window.__cardTimes.get(record.target.closest("article.card"));
+      if (times && times.ready === null) times.ready = now;
+    }
+  }
+}).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-disabled"] });
 """
 
 
@@ -265,7 +297,10 @@ async def bench(
                 try:
                     await context.add_init_script(WATCH_PAGE)
                     page = await context.new_page()
-                    page.set_default_timeout(8000)
+                    page.set_default_timeout(WAIT_MS)
+                    if CPU_THROTTLE > 1:
+                        cdp = await context.new_cdp_session(page)
+                        await cdp.send("Emulation.setCPUThrottlingRate", {"rate": CPU_THROTTLE})
                     found = Bench(lab, toolset, app, url, page, context)
                     watch(found)
                     if sign_in:
@@ -336,7 +371,7 @@ def background(coro: Any) -> asyncio.Task[Any]:
 
 async def settle_task(task: asyncio.Task[Any]) -> Any:
     try:
-        return await asyncio.wait_for(task, 10)
+        return await asyncio.wait_for(task, 30)
     finally:
         if not task.done():
             task.cancel()
@@ -346,7 +381,7 @@ def engaged(lab: Lab) -> bool:
     return bool(lab.estop.engaged)
 
 
-async def until(condition: Callable[[], bool], timeout_s: float = 5.0) -> None:
+async def until(condition: Callable[[], bool], timeout_s: float = 15.0) -> None:
     deadline = time.monotonic() + timeout_s
     while not condition():
         assert time.monotonic() < deadline, "condition not met in time"
@@ -379,16 +414,16 @@ async def press_approve(card: Any, press: Callable[[], Awaitable[None]], *, atte
     then waited for an approval that could not come.  That refusal, and only that one, is waited
     out (until Approve is available again) and the same press is made again.  Any other answer
     fails the test: a refusal for another reason (a check not ticked, a different request) at
-    once, a press that leads to no decision after ten seconds.  A press that the page takes
+    once, a press that leads to no decision after twenty seconds.  A press that the page takes
     empties that line before anything else, so the line still saying "moved" after the press
     means that this press was refused too.
     """
     approve = card.get_by_role("button", name="Approve")
     said = ""
     for _ in range(attempts):
-        await expect(approve).to_have_attribute("aria-disabled", "false", timeout=5000)
+        await expect(approve).to_have_attribute("aria-disabled", "false")
         await press()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 20
         while True:
             shown, said = await card.evaluate(
                 "card => [card.textContent, (card.querySelector('.card-error') || {}).textContent || '']"
@@ -510,7 +545,7 @@ async def test_a_chat_turn_waits_for_the_card_and_approving_needs_every_check() 
         for _ in range(5):
             await approve.click(force=True)
             with contextlib.suppress(AssertionError):
-                await expect(error).not_to_be_empty(timeout=1000)
+                await expect(error).not_to_be_empty(timeout=3000)
                 break
         await expect(error).to_contain_text("every check is ticked")
         assert b.lab.device("cf_1").locked is True  # type: ignore[attr-defined]
@@ -524,7 +559,7 @@ async def test_a_chat_turn_waits_for_the_card_and_approving_needs_every_check() 
         assert b.lab.device("cf_1").locked is False  # type: ignore[attr-defined]
         await expect(page.locator(".tool-state").first).to_have_text("ok")
         await expect(page).to_have_title("labmux - Bench 3")
-        await expect(card).to_have_count(0, timeout=10000)
+        await expect(card).to_have_count(0)
 
 
 async def test_deny_has_the_focus_and_the_keyboard_can_refuse() -> None:
@@ -571,9 +606,7 @@ async def test_a_high_risk_protocol_shows_its_plan_and_waits_before_approve() ->
         request = background(b.toolset.call("run_protocol", protocol, MODEL))
         card = b.card("Protocol of 3 steps")
         await expect(card).to_be_visible()
-        seen = time.monotonic()
         approve = card.get_by_role("button", name="Approve")
-        await expect(approve).to_have_attribute("aria-disabled", "true")
         assert "risk-high" in (await card.get_attribute("class") or "")
         await expect(card.locator(".risk-badge").first).to_have_text("HIGH RISK")
         await expect(card.locator(".requester-words")).to_contain_text("Mix then heat the plate")
@@ -582,8 +615,16 @@ async def test_a_high_risk_protocol_shows_its_plan_and_waits_before_approve() ->
         await expect(card.locator("ol.plan > li.flagged")).to_have_count(2)
         await expect(card).to_contain_text("scalding hazard above 90 degC")
         await expect(card.locator("table.params").last).to_contain_text("\u00b0C")
-        await expect(approve).to_have_attribute("aria-disabled", "false", timeout=5000)
-        assert time.monotonic() - seen >= 1.2
+        await expect(approve).to_have_attribute("aria-disabled", "false")
+        # The wait is measured on the page's own clock, from the moment the card was on the page to
+        # the moment Approve became available (WATCH_PAGE), not from when this test got to look:
+        # the page gives a person 1.5 s to read a high-risk request from the moment it shows it
+        # (WATCH_PAGE notes the card a moment after it went on the page, at the end of the task
+        # that put it there: hence a little less than 1.5 s).
+        shown, ready = await card.evaluate(
+            "card => { const t = window.__cardTimes.get(card); return [t.shown, t.ready]; }"
+        )
+        assert ready is not None and (ready - shown) / 1000 >= 1.4, (shown, ready)
         # Approve by keyboard: from Deny, Tab reaches Approve.
         await page.locator("#approvals-count").click()
         await expect(card.get_by_role("button", name="Deny")).to_be_focused()
@@ -756,7 +797,7 @@ async def test_a_device_panel_shows_live_values_and_stops_its_device() -> None:
         await expect(device).to_contain_text("Toys Inc. HS-1")
         shaker = b.lab.device("hs_1")
         shaker.temperature = 37.5  # type: ignore[attr-defined]
-        await expect(row).to_contain_text("37.5", timeout=6000)
+        await expect(row).to_contain_text("37.5")
         await device.get_by_role("button", name="Stop Heater-shaker").click()
         await expect(device.locator(".device-result")).to_contain_text("Accepted the stop")
         await expect(device.locator(".device-result")).to_contain_text("may still be coming to rest")
@@ -805,7 +846,7 @@ async def test_a_cut_event_stream_shows_reconnecting_and_then_the_current_state(
         await asyncio.sleep(0.3)
         await expect(page.locator("#estop-panel")).to_be_hidden()
         relay.resume()
-        await expect(page.locator("#connection")).to_have_text("live", timeout=15000)
+        await expect(page.locator("#connection")).to_have_text("live", timeout=2 * WAIT_MS)
         b.network_cut = False  # connected again: from here on a failed request is a fault again
         await expect(page.locator("#stale-banner")).to_be_hidden()
         await expect(page.locator("#estop-panel")).to_contain_text("EMERGENCY STOP ENGAGED")
@@ -1292,7 +1333,7 @@ async def test_requests_that_cannot_be_loaded_are_not_reported_as_nothing_waitin
         await expect(page.locator("#approvals-empty")).to_be_hidden()
         await page.unroute("**/api/approvals")
         card = b.card("start_mixing")  # the page asks again by itself
-        await expect(card).to_be_visible(timeout=8000)
+        await expect(card).to_be_visible()
         await expect(problem).to_be_hidden()
         await card.get_by_role("button", name="Deny").click()
         await settle_task(request)

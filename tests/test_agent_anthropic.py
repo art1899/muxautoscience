@@ -1314,7 +1314,9 @@ async def test_cancelling_while_the_reply_streams_keeps_and_hands_out_nothing(
     backend, sink = await started(fake), Sink()
     task = asyncio.ensure_future(ask(backend, "Dispense 1.5 mL.", sink))
     await half_way.wait()
-    await asyncio.sleep(0.01)  # let the frames reach the sink
+    async with asyncio.timeout(10):  # the frames have reached the sink
+        while sink.joined("text") != "Dispensing now.":
+            await asyncio.sleep(0.005)
 
     task.cancel()  # the person pressed stop while text was still arriving
     with pytest.raises(asyncio.CancelledError):

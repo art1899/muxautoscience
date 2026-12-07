@@ -1034,11 +1034,17 @@ async def test_audit_tail_follow_prints_new_records_until_stopped(demo: Path) ->
     out = io.StringIO()
     task = asyncio.create_task(cli.amain(["audit", "tail", "-n", "0", "--follow"], stop=stop, stdout=out))
     await asyncio.sleep(0.05)
-    assert out.getvalue() == ""
-    assert (await arun("read", "balance"))[0] == 0
-    with anyio.fail_after(10):
+    assert out.getvalue() == ""  # what was there before is not printed
+    # Records written from now on are.  On a busy computer the follower may not have reached the
+    # end of the file yet when the first of them are written; those then count as old ones, so
+    # the lab is used again until its records show up.
+    with anyio.fail_after(30):
         while "lab.stopped" not in out.getvalue():
-            await asyncio.sleep(0.02)
+            assert (await arun("read", "balance"))[0] == 0
+            for _ in range(50):
+                if "lab.stopped" in out.getvalue():
+                    break
+                await asyncio.sleep(0.02)
     stop.set()
     assert await task == 0
     assert "lab.started" in out.getvalue()

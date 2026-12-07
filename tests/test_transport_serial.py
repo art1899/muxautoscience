@@ -53,7 +53,7 @@ pytestmark = pytest.mark.anyio
 needs_pty = pytest.mark.skipif(not hasattr(os, "openpty"), reason="needs pseudo-terminals (POSIX)")
 
 
-async def eventually(condition: Callable[[], object], within_s: float = 5.0) -> None:
+async def eventually(condition: Callable[[], object], within_s: float = 10.0) -> None:
     """Wait until ``condition()`` is true; fail, rather than hang, if it never is."""
     async with asyncio.timeout(within_s):
         while not condition():
@@ -62,10 +62,17 @@ async def eventually(condition: Callable[[], object], within_s: float = 5.0) -> 
 
 @pytest.fixture(autouse=True)
 def threads() -> Iterator[None]:
-    """No test may leave a thread behind (the tests themselves wait for theirs to end)."""
+    """No test may leave a thread behind (the tests themselves wait for theirs to end).
+
+    A thread that has been told to end may take a moment to do so on a slow machine: it is given
+    ten seconds, and one that is still there then has been left behind.
+    """
     before = threading.active_count()
     yield
-    assert threading.active_count() == before
+    deadline = time.monotonic() + 10
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert threading.active_count() == before, [thread.name for thread in threading.enumerate()]
 
 
 class Instrument:
@@ -695,7 +702,8 @@ async def test_an_instrument_that_keeps_talking_after_a_timeout_is_not_sent_the_
 
     async with (
         Instrument(chatter) as instrument,
-        connected(instrument, resync_settle_s=0.1, resync_timeout_s=0.2) as transport,
+        # A quiet window long against a slow machine's pauses: the chatter is never silent that long.
+        connected(instrument, resync_settle_s=1.0, resync_timeout_s=2.0) as transport,
     ):
         await transport.send("START")
         with pytest.raises(CommandTimeoutError):
@@ -706,7 +714,7 @@ async def test_an_instrument_that_keeps_talking_after_a_timeout_is_not_sent_the_
         with pytest.raises(CommunicationError) as info:
             await transport.ask("STATUS?")
         assert not isinstance(info.value, CommandTimeoutError)
-        assert "within 0.2 s" in info.value.message
+        assert "within 2 s" in info.value.message
         assert "nothing was sent" in info.value.message
         assert info.value.hint
         await eventually(lambda: b"START\n" in instrument.received)
@@ -759,7 +767,7 @@ async def test_an_instrument_that_never_stops_talking_cannot_stall_ask() -> None
             await asyncio.sleep(0)
 
     async with Instrument(chatter) as instrument, connected(instrument) as transport:
-        async with asyncio.timeout(2):  # throwing old input away must give up when there is always more
+        async with asyncio.timeout(10):  # throwing old input away must give up when there is always more
             reply = await transport.ask("STATUS?")
         assert "noise".endswith(reply)  # whatever line was passing; the cut may be inside it
 
@@ -918,6 +926,9 @@ async def test_closing_an_rfc2217_port_ends_pyserials_reader_without_waking_it(
     # the socket returns, and pyserial counts on shutting the socket down to make it return.  On
     # macOS that wake-up was seen not to come: the read waited out its 5 s socket timeout, close()
     # gave up on the threads, and they outlived the port.  Here shutting down wakes nothing at all.
+    # close() gives up on the threads after 1 + 30 s here (1 + 3 s otherwise): far longer than
+    # the limit below, so that a close that waited for that cannot pass, however slow the machine.
+    monkeypatch.setattr("labmux.transports.serial._STOP_LIMIT_S", 30.0)
     async with DeviceServer(rfc2217=True) as server:
         transport = SerialTransport(port=server.url)
         await transport.open()
@@ -925,7 +936,7 @@ async def test_closing_an_rfc2217_port_ends_pyserials_reader_without_waking_it(
             assert await transport.ask("*IDN?") == "re:*IDN?"
             monkeypatch.setattr(socket.socket, "shutdown", lambda self, how: None)
         finally:
-            async with asyncio.timeout(3):  # not the 4 s after which close gives up on the threads
+            async with asyncio.timeout(10):  # not the 31 s after which close gives up on the threads
                 await transport.close()
     # ... and the threads fixture finds them gone.
 
@@ -979,7 +990,12 @@ async def test_a_read_waiting_when_the_port_vanishes_is_woken() -> None:
 
 @needs_pty
 async def test_the_port_vanishing_while_the_next_command_waits_for_silence_fails_at_once() -> None:
-    async with Instrument(silent) as instrument, connected(instrument, timeout_s=30) as transport:
+    # The silence it listens for (5 s) lasts longer than the test takes to hang up, however slow
+    # the machine.
+    async with (
+        Instrument(silent) as instrument,
+        connected(instrument, timeout_s=30, resync_settle_s=5.0, resync_timeout_s=10.0) as transport,
+    ):
         with pytest.raises(CommandTimeoutError):
             await transport.ask("SLOW?", timeout_s=0.05)
         stopping = asyncio.create_task(transport.send("STOP"))
@@ -1156,11 +1172,16 @@ async def test_closing_neither_sends_nor_waits_for_a_command_that_was_still_wait
         with pytest.raises(asyncio.CancelledError):
             await stuck
         waiting = asyncio.create_task(transport.send("OUTPUT ON"))  # behind it, with 30 s to wait
-        await asyncio.sleep(0.01)
-        async with asyncio.timeout(2):
+        # It is under way (resynchronising before it writes) when the transport is closed: on a
+        # slow machine a fixed pause could end before the command had begun.
+        await eventually(lambda: transport._resyncing)
+        async with asyncio.timeout(10):  # not the 30 s the waiting command has
             await transport.close()
-            with pytest.raises(CommunicationError, match="is closed") as info:
+            # Which of the two it says depends on where in its resynchronisation the close found
+            # it (inside a wait, or between two steps): either way the port went before it wrote.
+            with pytest.raises(CommunicationError, match="is closed|is not open") as info:
                 await waiting
+        assert not isinstance(info.value, CommandTimeoutError)
         assert info.value.hint
         instrument.listen()
         await asyncio.sleep(0.05)
@@ -1363,9 +1384,15 @@ async def test_what_the_instrument_says_while_it_settles_is_thrown_away() -> Non
             instrument.write(b"re:" + line)
 
     async with Instrument(behave) as instrument:
-        transport = SerialTransport(port=instrument.port, settle_s=0.1)
+        # A second to settle: the instrument speaks within it, however slow the machine.
+        transport = SerialTransport(port=instrument.port, settle_s=1.0)
         opening = asyncio.create_task(transport.open())
-        await asyncio.sleep(0.04)
+        await eventually(  # the port is open (its reader thread has started) and settling
+            lambda: any(
+                thread.name.startswith("labmux serial reader") and thread.is_alive()
+                for thread in threading.enumerate()
+            )
+        )
         instrument.write(b"ACME bootloader 2.1\nready\n")  # it restarted when the port opened
         await opening
         try:
@@ -1427,9 +1454,16 @@ async def test_an_open_that_does_not_come_back_gives_up_and_leaves_nothing_behin
 @needs_pty
 async def test_a_port_that_vanishes_while_it_settles_does_not_count_as_open() -> None:
     async with Instrument(silent) as instrument:
-        transport = SerialTransport(port=instrument.port, settle_s=0.1)
+        # A second to settle: the port goes away within it, however slow the machine.
+        transport = SerialTransport(port=instrument.port, settle_s=1.0)
         opening = asyncio.create_task(transport.open())
-        await asyncio.sleep(0.03)  # the port is open and settling
+        # The port is open and settling: its reader thread has started.
+        await eventually(
+            lambda: any(
+                thread.name.startswith("labmux serial reader") and thread.is_alive()
+                for thread in threading.enumerate()
+            )
+        )
         instrument.hang_up()
         with pytest.raises(CommunicationError, match="failed") as info:
             await opening
@@ -1460,7 +1494,7 @@ async def test_a_reader_thread_that_is_stuck_in_the_driver_does_not_keep_the_por
     transport = SerialTransport(port="/dev/ttyUSB7")
     await transport.open()
     try:
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(10):
             await transport.close()
         assert not port.is_open  # closed all the same: the next program, or the next open, can have it
     finally:
@@ -1481,7 +1515,7 @@ async def test_a_write_that_is_stuck_in_the_driver_does_not_keep_close_waiting_f
     try:
         with pytest.raises(CommandTimeoutError):
             await transport.send("OUTPUT ON")  # the worker thread stays inside the write
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(10):
             await transport.close()  # gives up on the thread, which still has the port
         assert not transport.is_open
         assert port.is_open
@@ -1499,7 +1533,7 @@ async def test_closing_lets_unsent_bytes_leave_and_drops_those_that_are_stuck(
     in_place_of_pyserial(monkeypatch, port)
     transport = SerialTransport(port="/dev/ttyUSB7")
     await transport.open()
-    async with asyncio.timeout(2):  # bytes that do not move must not keep the close waiting
+    async with asyncio.timeout(10):  # bytes that do not move must not keep the close waiting
         await transport.close()
     # Dropped before the port is closed: closing a port with unsent bytes can take half a minute.
     assert port.events == [f"reset_output_buffer, dropping {dropped}", "close"]
@@ -1525,7 +1559,7 @@ async def test_a_port_left_open_by_an_event_loop_that_is_over_is_refused_until_i
             assert "open it again" in (info.value.hint or "")
         await asyncio.sleep(0.02)
         assert instrument.received == b""  # and nothing went out behind the error
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(10):
             await transport.close()  # here, where the port's threads have nobody else to report to
         assert not transport.is_open
         assert threading.active_count() == before

@@ -2186,13 +2186,19 @@ async def test_time_scale_changes_the_speed_and_nothing_else(time_scale: float) 
     assert before - latest >= 30.0
 
 
+async def _running(device: Any, program: str) -> None:
+    """Wait until ``program`` has begun on ``device``."""
+    async with asyncio.timeout(10):
+        while await device.read("active_program") != program:
+            await asyncio.sleep(0.005)
+
+
 async def test_cancelling_and_stopping_work_on_real_time() -> None:
     washer, _ = await _make(_Washer, manual=False, time_scale=100.0)
     samples = [{"sample_id": f"S-{n}"} for n in range(3)]  # 1800 simulated seconds: 18 real ones
     request = {"program_name": "hplc_gradient_10min", "samples": samples}
     run = asyncio.ensure_future(washer.invoke("start_program", request))
-    await asyncio.sleep(0.02)
-    assert await washer.read("active_program") == "hplc_gradient_10min"
+    await _running(washer, "hplc_gradient_10min")
     remaining = await washer.read("program_remaining_s")
     assert 0 < remaining < 1800
     run.cancel()
@@ -2202,7 +2208,7 @@ async def test_cancelling_and_stopping_work_on_real_time() -> None:
     assert washer.sim_run_duration_s <= washer.clock.now() - washer.sim_run_started_at
 
     run = asyncio.ensure_future(washer.invoke("start_program", request))
-    await asyncio.sleep(0.02)
+    await _running(washer, "hplc_gradient_10min")
     await washer.stop()
     stopped_at = washer.clock.now()
     with pytest.raises(CommandStoppedError, match="was stopped after"):

@@ -48,8 +48,29 @@ def _mixes(hs: ToyHeaterShaker) -> int:
 
 async def _done(outcome: Job | dict[str, Any]) -> Job:
     assert isinstance(outcome, Job)
-    await outcome.wait(5)
+    await outcome.wait(10)
     return outcome
+
+
+def _held_waits(lab: Lab) -> asyncio.Event:
+    """The wait steps of protocols in ``lab`` last until the returned event is set.
+
+    What a test does "while the plan waits" then happens while it waits, however slow the
+    machine: a clock would let the wait end first.
+    """
+    go = asyncio.Event()
+
+    async def sleep(seconds: float) -> None:
+        await go.wait()
+
+    lab.sleep = sleep  # type: ignore[method-assign]
+    return go
+
+
+async def _until(condition: Any, timeout_s: float = 10.0) -> None:
+    async with asyncio.timeout(timeout_s):
+        while not condition():
+            await asyncio.sleep(0.005)
 
 
 # ---------------------------------------------------------------------------
@@ -131,13 +152,15 @@ async def test_a_repeat_that_ran_while_the_plan_waited_ends_the_plan_at_that_ste
     hs = lab.device("hs_1")
     assert isinstance(hs, ToyHeaterShaker)
     approver = Approver(True)
+    go = _held_waits(lab)
     async with lab:
         plan = await lab.run_protocol([{"wait_s": 0.3}, MIX], name="later", ctx=_ctx(approver))
         assert isinstance(plan, Job)
-        await asyncio.sleep(0.05)
+        await _until(lambda: plan.steps[0]["status"] == "running")
         single = await lab.execute("hs_1", "start_mixing", {"speed_rpm": 300}, ctx=_ctx(approver))
         assert single.state is JobState.SUCCEEDED and approver.requests == []
-        await plan.wait(5)
+        go.set()
+        await plan.wait(10)
         # Refused like a step that needs an approval the plan does not have.
         assert plan.state is JobState.DENIED, plan.snapshot()
         assert plan.error is not None and plan.error["code"] == "approval_unavailable"
@@ -156,15 +179,17 @@ async def test_a_no_reaches_a_step_of_a_plan_approved_before_it(params: dict[str
     hs = lab.device("hs_1")
     assert isinstance(hs, ToyHeaterShaker)
     yes, no = Approver(True), Approver(False)
+    go = _held_waits(lab)
     async with lab:
         plan = await lab.run_protocol([{"wait_s": 0.3}, MIX], name="queued", ctx=_ctx(yes))
         assert isinstance(plan, Job)
-        await plan.wait_decided(5)
+        await plan.wait_decided(10)
         assert len(yes.requests) == 1
         # The same session asks for the command on its own; a person says no.
         single = await lab.execute("hs_1", "start_mixing", params, ctx=_ctx(no))
         assert single.state is JobState.DENIED and len(no.requests) == 1
-        await plan.wait(5)
+        go.set()
+        await plan.wait(10)
         assert plan.state is JobState.FAILED, plan.snapshot()
         assert plan.error is not None and "pat declined hs_1.start_mixing" in plan.error["message"]
         assert plan.error["code"] == "safety_violation" and plan.error["failed_step"] == 2
@@ -183,14 +208,16 @@ async def test_a_no_to_a_single_command_reaches_a_queued_protocol_step() -> None
     hs = lab.device("hs_1")
     assert isinstance(hs, ToyHeaterShaker)
     approver = Approver(False)
+    go = _held_waits(lab)
     async with lab:
         plan = await lab.run_protocol([{"wait_s": 0.3}, MIX], name="queued", ctx=_ctx(approver))
         assert isinstance(plan, Job)
-        await asyncio.sleep(0.05)
+        await _until(lambda: plan.steps[0]["status"] == "running")
         # Above the standing approval's bound: put to a person, who declines.
         single = await lab.execute("hs_1", "start_mixing", {"speed_rpm": 900}, ctx=_ctx(approver))
         assert single.state is JobState.DENIED and len(approver.requests) == 1
-        await plan.wait(5)
+        go.set()
+        await plan.wait(10)
         assert plan.state is JobState.FAILED and _mixes(hs) == 0
         events = [r["event"] for r in lab.audit.recent(500)]
         assert "command.started" not in events[events.index("approval.denied") :]
@@ -325,7 +352,8 @@ async def test_an_actor_named_like_a_session_is_not_that_session() -> None:
 
 async def test_a_stop_command_withdraws_a_queued_command_of_its_capability() -> None:
     lab = Lab("h3", policy=SafetyPolicy(confirm_at="high", busy_wait_s=5))
-    hs = lab.add_device(ToyHeaterShaker("hs_1", options={"step_s": 0.05}))
+    # Six seconds: the program still runs when the stop comes, however slow the machine.
+    hs = lab.add_device(ToyHeaterShaker("hs_1", options={"step_s": 1.0}))
     assert isinstance(hs, ToyHeaterShaker)
     ctx = CallContext(actor="model:x", session_id="s1")
     async with lab:
@@ -337,13 +365,13 @@ async def test_a_stop_command_withdraws_a_queued_command_of_its_capability() -> 
         stop = await lab.execute("hs_1", "stop_mixing", ctx=ctx)
         assert stop.state is JobState.SUCCEEDED
         for job in (running, queued_mix):
-            await job.wait(2)
+            await job.wait(10)
             assert job.state is JobState.CANCELLED, job.snapshot()
             assert job.error is not None and job.error["code"] == "stopped"
         assert queued_mix.error is not None and "before it started" in queued_mix.error["message"]
         assert "stop_mixing" in queued_mix.error["message"]
         # Another capability on the device is left alone, and nothing of the mixer ran after the stop.
-        await queued_heat.wait(2)
+        await queued_heat.wait(10)
         assert queued_heat.state is JobState.SUCCEEDED
         assert not any(name == "start_mixing" for name, _ in hs.calls)
 
@@ -359,12 +387,11 @@ async def test_a_stop_command_leaves_a_job_waiting_for_a_person_alone() -> None:
     ctx = CallContext(actor="model:x", session_id="s1", approver=slow_person, approver_trust="operator")
     async with lab:
         waiting = await lab.submit("hs_1", "start_mixing", {"speed_rpm": 200}, ctx=ctx)
-        await asyncio.sleep(0.02)
-        assert waiting.state is JobState.PENDING_APPROVAL
+        await _until(lambda: waiting.state is JobState.PENDING_APPROVAL)
         await lab.execute("hs_1", "stop_mixing", ctx=CallContext(actor="model:x", session_id="s1"))
         assert waiting.state is JobState.PENDING_APPROVAL
         gate.set()
-        await waiting.wait(2)
+        await waiting.wait(10)
         assert waiting.state is JobState.SUCCEEDED
 
 
@@ -834,9 +861,14 @@ async def test_a_job_says_how_long_it_waited_and_how_long_it_ran() -> None:
         pending = job.snapshot()
         assert "elapsed_s" not in pending and pending["waiting_s"] >= 0.04
         gate.set()
-        await job.wait(2)
+        await job.wait(10)
         done = job.snapshot()
-        assert "waiting_s" not in done and done["elapsed_s"] < 0.04
+        assert "waiting_s" not in done
+        # It ran from the moment it started, after the approval it waited for (at least 0.05 s):
+        # that wait is not counted.  The job's own clock, not how fast this machine ran it.
+        assert job.started_at is not None and job.finished_at is not None
+        assert job.started_at - job.created_at >= 0.04
+        assert done["elapsed_s"] == round(job.finished_at - job.started_at, 3)
 
 
 # ---------------------------------------------------------------------------
@@ -855,7 +887,7 @@ async def test_stop_and_approval_times_are_given_in_words_and_relative() -> None
     async with lab:
         tools = Toolset(lab)
         await lab.submit("hs_1", "start_mixing", {"speed_rpm": 300}, ctx=ctx)
-        await asyncio.sleep(0.02)
+        await _until(lambda: bool(lab.approvals.pending()))
         (pending,) = (await tools.call("get_lab_status", {})).data["pending_approvals"]
         assert 290 < pending["expires_in_s"] <= 300
         assert pending["expires_at_utc"].endswith("Z") and "T" in pending["created_at_utc"]

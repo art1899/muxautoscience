@@ -22,12 +22,33 @@ import httpx2
 import pytest
 
 from conftest import Approver, make_lab
-from labmux import CallContext, Lab, SafetyPolicy, Toolset
+from labmux import CallContext, Lab, Risk, SafetyPolicy, Toolset, command
 from labmux.errors import AuditError, ConfigurationError, RateLimitedError
 from labmux.jobs import Job, JobState
 from labmux.web import ConsoleServer, create_app, default_allowed_hosts, run_console
 from labmux.web.presence import Presence
 from toys import ToyCentrifuge, ToyHeaterShaker, ToyScale
+
+
+class ParkingShaker(ToyHeaterShaker):
+    """A heater-shaker with a step that cannot be interrupted and lasts until the test lets it end.
+
+    (Its ``home`` cannot be interrupted either, but it has a hard time limit of 0.2 s: on a slow
+    machine the test could not count on catching it under way, nor on it ending in time.)
+    """
+
+    driver = "test.parking_shaker"
+
+    def setup(self) -> None:
+        super().setup()
+        self.parked = asyncio.Event()
+
+    @command(risk=Risk.MODERATE)
+    async def park(self) -> None:
+        """Park the plate clamp (cannot be interrupted)."""
+        self.calls.append(("park", {}))
+        await self.parked.wait()
+
 
 pytestmark = pytest.mark.anyio
 
@@ -77,7 +98,7 @@ async def settle(rounds: int = 10) -> None:
         await asyncio.sleep(0)
 
 
-async def until(condition: Callable[[], bool], timeout_s: float = 2.0) -> None:
+async def until(condition: Callable[[], bool], timeout_s: float = 10.0) -> None:
     """Wait (in real time, briefly) until ``condition()`` holds."""
     async with asyncio.timeout(timeout_s):
         while not condition():
@@ -346,20 +367,30 @@ async def test_jobs_are_listed_active_first_and_the_operator_may_cancel_anyones(
     assert extra.status_code == 400 and error_of(extra)["type"] == "unknown_field"
 
 
-async def test_a_command_that_cannot_be_interrupted_is_not_cancelled(
-    lab: Lab, http: httpx2.AsyncClient
-) -> None:
-    lab.device("hs_1").home_delay = 0.15  # type: ignore[attr-defined]
-    job = await lab.submit(
-        "hs_1",
-        "home",
-        {},
-        ctx=CallContext(actor="pat", source="test", approver_trust="operator", approver=Approver(True)),
-    )
-    await until(lambda: job.state is JobState.RUNNING)
-    refused = await http.post(f"/api/jobs/{job.id}/cancel", json={}, headers=BEARER)
-    assert refused.status_code == 409 and error_of(refused)["type"] == "not_cancellable"
-    await job.wait(2)
+async def test_a_command_that_cannot_be_interrupted_is_not_cancelled() -> None:
+    lab = Lab("test lab", policy=SafetyPolicy(stop_timeout_s=0.05))
+    hs = ParkingShaker("hs_1")
+    lab.add_device(hs)
+    async with lab:
+        app = build(lab)
+        try:
+            async with client_for(app) as http:
+                job = await lab.submit(
+                    "hs_1",
+                    "park",
+                    {},
+                    ctx=CallContext(
+                        actor="pat", source="test", approver_trust="operator", approver=Approver(True)
+                    ),
+                )
+                await until(lambda: job.state is JobState.RUNNING)
+                refused = await http.post(f"/api/jobs/{job.id}/cancel", json={}, headers=BEARER)
+                assert refused.status_code == 409 and error_of(refused)["type"] == "not_cancellable"
+                assert job.state is JobState.RUNNING
+                hs.parked.set()
+                assert await job.wait(10) and job.state is JobState.SUCCEEDED
+        finally:
+            await app.state.console.aclose()
 
 
 async def test_the_audit_tail_is_newest_last(lab: Lab, http: httpx2.AsyncClient) -> None:
@@ -551,7 +582,7 @@ async def test_stops_are_served_while_the_console_shuts_down_and_nothing_else_is
 
 async def test_without_a_console_a_request_that_needs_an_operator_fails_at_once(lab: Lab) -> None:
     job = await lab.submit("hs_1", "start_mixing", {"speed_rpm": 300}, ctx=MODEL)
-    await job.wait(1)
+    await job.wait(10)
     assert job.state is JobState.DENIED and job.error["code"] == "approval_unavailable"
 
 
@@ -606,7 +637,7 @@ async def test_approving_and_denying_through_the_console(
         "channel": "console",
         "job_id": job.id,
     }
-    await job.wait(2)
+    await job.wait(10)
     assert job.state is JobState.SUCCEEDED
     granted = events_of(lab, "approval.granted")[-1]
     assert (granted["approver"], granted["channel"], granted["comment"]) == ("pat", "console", "go")
@@ -627,7 +658,7 @@ async def test_approving_and_denying_through_the_console(
         f"/api/approvals/{pending.id}", json={"approved": False, "comment": "not today"}, headers=page
     )
     assert denied.status_code == 200 and denied.json()["outcome"] == "denied"
-    await other.wait(2)
+    await other.wait(10)
     assert other.state is JobState.DENIED and "not today" in other.error["message"]
 
     unknown = await http.post("/api/approvals/apr-00000000", json={"approved": True}, headers=page)
@@ -654,7 +685,7 @@ async def test_to_approve_every_operator_check_must_be_confirmed(
         url, json={"approved": True, "confirmed_checks": list(reversed(checks))}, headers=BEARER
     )
     assert ok.status_code == 200 and ok.json()["outcome"] == "approved"
-    await job.wait(2)
+    await job.wait(10)
     assert job.state is JobState.SUCCEEDED
 
 
@@ -682,7 +713,7 @@ async def test_a_high_risk_request_cannot_be_approved_on_reflex(
     assert job.state is JobState.PENDING_APPROVAL
     ok = await http.post(url, json={"approved": True}, headers={**pat, **PAGE})
     assert ok.status_code == 200 and ok.json()["approver"] == "pat"
-    await job.wait(2)
+    await job.wait(10)
     assert job.state is JobState.SUCCEEDED
 
 
@@ -694,12 +725,12 @@ async def test_a_high_risk_request_can_be_denied_at_once(
     approval_id = lab.approvals.pending()[0].id
     denied = await http.post(f"/api/approvals/{approval_id}", json={"approved": False}, headers=BEARER)
     assert denied.status_code == 200 and denied.json()["outcome"] == "denied"
-    await job.wait(2)
+    await job.wait(10)
     assert job.state is JobState.DENIED
 
 
 async def test_an_expired_request_cannot_be_answered() -> None:
-    lab = new_lab(approval_timeout_s=0.05)
+    lab = new_lab(approval_timeout_s=1.0)  # long enough to be seen pending on a slow machine
     async with lab:
         app = build(lab)
         try:
@@ -708,7 +739,7 @@ async def test_an_expired_request_cannot_be_answered() -> None:
                 job = await lab.submit("hs_1", "start_mixing", {"speed_rpm": 300}, ctx=MODEL)
                 await until(lambda: bool(lab.approvals.pending()))
                 approval_id = lab.approvals.pending()[0].id
-                await job.wait(1)
+                await job.wait(10)
                 assert job.state is JobState.DENIED and job.error["code"] == "approval_timeout"
                 late = await http.post(
                     f"/api/approvals/{approval_id}", json={"approved": True}, headers=BEARER
@@ -791,7 +822,7 @@ class EventReader:
     def __init__(self, response: httpx2.Response) -> None:
         self._lines = response.aiter_lines()
 
-    async def next(self, timeout_s: float = 2.0) -> dict[str, Any]:
+    async def next(self, timeout_s: float = 10.0) -> dict[str, Any]:
         """The next message: ``{"event", "id"?, "data"}``, or ``{"comment": text}``; ``{}`` when the stream ended."""
         message: dict[str, Any] = {}
         async with asyncio.timeout(timeout_s):
@@ -809,7 +840,7 @@ class EventReader:
                 message[name] = json.loads(value) if name == "data" else value
         return message
 
-    async def until(self, event: str, timeout_s: float = 2.0) -> dict[str, Any]:
+    async def until(self, event: str, timeout_s: float = 10.0) -> dict[str, Any]:
         while True:
             message = await self.next(timeout_s)
             assert message, f"the stream ended before {event!r}"
@@ -921,7 +952,7 @@ async def test_presence_follows_the_event_streams_with_a_grace_period(lab: Lab, 
         # The request already waiting goes on waiting (it expires on its own); a new one fails at once.
         assert job.state is JobState.PENDING_APPROVAL
         refused = await lab.submit("hs_1", "start_mixing", {"speed_rpm": 500}, ctx=MODEL)
-        await refused.wait(1)
+        await refused.wait(10)
         assert refused.state is JobState.DENIED and refused.error["code"] == "approval_unavailable"
 
 
@@ -983,7 +1014,7 @@ async def test_shutting_down_ends_open_streams_promptly_and_leaves_no_task(lab: 
         loop = asyncio.get_running_loop()
         started = loop.time()
         stopping = asyncio.ensure_future(server.stop())
-        assert await reader.next(timeout_s=2.0) == {}  # the stream ends
+        assert await reader.next() == {}  # the stream ends
         await asyncio.wait_for(stopping, 3.0)
         assert loop.time() - started < 1.5
     assert not app.state.console.presence.attached and lab.approvals.channels == []
@@ -1092,8 +1123,8 @@ async def test_no_token_cookie_or_authorization_header_appears_anywhere(
                 await client.get("/api/jobs", headers=BEARER),
             ):
                 seen.append(response.text)
-            await job.wait(2)
-            while message := await reader.next(timeout_s=0.3):
+            await job.wait(10)
+            while message := await reader.next():
                 seen.append(json.dumps(message))
                 if message.get("event") == "estop.engaged":
                     break
@@ -1212,8 +1243,8 @@ async def test_a_stop_is_carried_out_even_if_its_body_never_arrives(
         try:
             writer.write(head)
             await writer.drain()
-            await until(lambda: bool(lab.estop.engaged), timeout_s=3.0)
-            async with asyncio.timeout(2.0):
+            await until(lambda: bool(lab.estop.engaged))
+            async with asyncio.timeout(10):
                 assert (await reader.readline()).startswith(b"HTTP/1.1 200")
         finally:
             writer.close()

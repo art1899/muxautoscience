@@ -726,15 +726,31 @@ def test_h6_a_configuration_still_gives_the_same_message() -> None:
 
 
 class _Stubborn(SimDevice, SiteScale):
-    """A scale whose stop() and tare ignore cancellation for a while (0.2 s)."""
+    """A scale whose stop() and tare ignore cancellation until the test lets go of them.
+
+    They hold on for up to 10 s: far longer than the kit's limits, so that a kit which waited for
+    them could not be mistaken for one that gave up in time, however slow the machine is.
+    """
 
     driver = "test.final_stubborn"
+    let_go = False
+    holding = 0
 
     async def _hold_on(self) -> None:
-        deadline = time.monotonic() + 0.2
-        while time.monotonic() < deadline:
-            with contextlib.suppress(asyncio.CancelledError):  # what it is here to show: never do this
-                await asyncio.sleep(0.01)
+        self.holding += 1
+        try:
+            deadline = time.monotonic() + 10.0
+            while not self.let_go and time.monotonic() < deadline:
+                with contextlib.suppress(asyncio.CancelledError):  # what it is here to show: never do this
+                    await asyncio.sleep(0.01)
+        finally:
+            self.holding -= 1
+
+    async def release(self) -> None:
+        """Let go, and wait for every abandoned stop and tare to end before the test does."""
+        self.let_go = True
+        while self.holding:
+            await asyncio.sleep(0.01)
 
     async def stop(self) -> None:
         if getattr(self, "stubborn_stop", False):
@@ -759,11 +775,12 @@ async def test_h1_a_stop_that_swallows_its_cancellation_is_an_error_found_within
     started = time.monotonic()
     await _cancelled_stop(device, problems, "s", 0.03)
     took = time.monotonic() - started
-    assert took < 0.15, took  # the limit, and the follow-up stop's limit - not the 0.2 s it holds on
+    # The kit's limit (0.03 s) and room for a slow machine - not the 10 s the stop holds on for.
+    assert took < 2.0, took
     assert [(p.level, p.message.split(";")[0]) for p in problems] == [
         ("error", "did not give way within 0.03 s of being cancelled")
     ]
-    await asyncio.sleep(0.2)  # let the abandoned task end before the test does
+    await device.release()
 
 
 async def test_h1_a_command_that_swallows_its_cancellation_at_its_deadline_is_an_error() -> None:
@@ -774,9 +791,9 @@ async def test_h1_a_command_that_swallows_its_cancellation_at_its_deadline_is_an
     problems: list[Any] = []
     started = time.monotonic()
     await _stop_after_deadline(device, "tare_scale", {}, problems, "s", 0.03)
-    assert time.monotonic() - started < 0.15
+    assert time.monotonic() - started < 2.0  # not the 10 s the command holds on for
     assert [p.message for p in problems] == ["ignored the cancellation at its deadline for 0.03 s"]
-    await asyncio.sleep(0.2)
+    await device.release()
 
 
 async def test_h1_the_follow_up_stop_is_bounded_too() -> None:
@@ -787,7 +804,7 @@ async def test_h1_the_follow_up_stop_is_bounded_too() -> None:
     problems: list[Any] = []
     await _stop_now(device, problems, "s", 0.03, "right after")
     assert [p.message for p in problems] == ["right after: did not return within 0.03 s"]
-    await asyncio.sleep(0.2)
+    await device.release()
 
 
 # --------------------------------------------------------------------------
