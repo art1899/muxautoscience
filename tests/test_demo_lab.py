@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import importlib.resources
 import itertools
+import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,8 +40,10 @@ TEMPLATE = ROOT / "src" / "labmux" / "templates" / "demo_lab.yaml"
 EXAMPLES = ROOT / "examples"
 CONFIGS = [TEMPLATE, EXAMPLES / "demo_lab.yaml", EXAMPLES / "full_bench.yaml", EXAMPLES / "mixed_lab.yaml"]
 
-#: Each scripted scenario must be over within this much real time.
-SCENARIO_BUDGET_S = 2.0
+#: Each scripted scenario must be over within this much real time.  Windows gets more: its timers
+#: tick about every 15.6 ms, so each of a scenario's many short simulated waits takes up to one tick
+#: longer there (the dilution series took 2.9 s on a Windows CI runner and well under 2 s elsewhere).
+SCENARIO_BUDGET_S = 6.0 if sys.platform == "win32" else 2.0
 
 
 @contextlib.asynccontextmanager
